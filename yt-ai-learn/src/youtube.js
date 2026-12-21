@@ -19,8 +19,8 @@
     ttsRequestSeq: 0,
     ttsAudioCache: new Map(), // key -> dataUrl
     ttsInFlightPromises: new Map(), // key -> Promise<dataUrl|null>
-    ttsPrefetchRunning: false,
-    ttsPlayQueue: [], // [{ segIndex, audioUrl }]
+    ttsPrefetchToken: 0,
+    ttsPlayQueue: [], // max 1 item: [{ segIndex, segDur, audioUrl }]
     lastSpokenIndex: -1,
     savedVolume: null,
     activeTab: 'summary', // 'summary' | 'explain' | 'ask'
@@ -413,6 +413,7 @@
 
   function handlePlay() {
     applyVoiceDucking();
+    renderCurrentSubtitle();
   }
 
   function attachVideoListener() {
@@ -423,6 +424,7 @@
     video.addEventListener('seeked', handleSeeked);
     video.addEventListener('pause', handlePause);
     video.addEventListener('play', handlePlay);
+    video.addEventListener('playing', handlePlay);
   }
 
   // =========================================================================
@@ -478,6 +480,7 @@
 
   function stopVoice(keepDucking = false) {
     state.ttsRequestSeq++;
+    state.ttsPrefetchToken++;
     state.ttsPlayQueue = [];
     if (state.currentAudio) {
       try {
@@ -532,27 +535,25 @@
   }
 
   async function prefetchTtsAround(segIndex) {
-    if (!state.voiceEnabled || state.ttsPrefetchRunning) return;
-    state.ttsPrefetchRunning = true;
+    if (!state.voiceEnabled) return;
+    const myToken = ++state.ttsPrefetchToken;
     const requestedVideoId = state.videoId;
     const voice = getActiveTtsVoice();
-    try {
-      // Sequential prefetch (1 at a time) so single-GPU Colab F5-TTS never congests
-      for (let offset = 1; offset <= 4; offset++) {
-        if (!state.voiceEnabled || state.videoId !== requestedVideoId) break;
-        const nextIdx = segIndex + offset;
-        const tr = state.translations[nextIdx];
-        if (!tr) continue;
-        const cacheKey = `${voice}|${tr}`;
-        if (state.ttsAudioCache.has(cacheKey)) continue;
-        try {
-          await fetchTtsAudioUrl(tr, voice);
-        } catch (_) {
-          break;
-        }
+    // Sequential prefetch (1 at a time), cancelled immediately on seek/stop via myToken
+    for (let offset = 1; offset <= 4; offset++) {
+      if (!state.voiceEnabled || state.videoId !== requestedVideoId || myToken !== state.ttsPrefetchToken) {
+        break;
       }
-    } finally {
-      state.ttsPrefetchRunning = false;
+      const nextIdx = segIndex + offset;
+      const tr = state.translations[nextIdx];
+      if (!tr) continue;
+      const cacheKey = `${voice}|${tr}`;
+      if (state.ttsAudioCache.has(cacheKey)) continue;
+      try {
+        await fetchTtsAudioUrl(tr, voice);
+      } catch (_) {
+        break;
+      }
     }
   }
 
@@ -568,8 +569,15 @@
     if (!next?.audioUrl) return;
 
     const audio = new Audio(next.audioUrl);
-    // Slightly speed up if another line is already waiting so dubbing never falls behind
-    audio.playbackRate = state.ttsPlayQueue.length > 0 ? 1.15 : 1.04;
+    audio.playbackRate = 1.1;
+    // Auto-speed fit: match audio length to the clip's cue window (1.05x - 1.55x) so fast videos stay synced!
+    audio.onloadedmetadata = () => {
+      if (Number.isFinite(audio.duration) && audio.duration > 0 && next.segDur > 0) {
+        const targetDur = Math.max(1.2, next.segDur * 0.95);
+        const ratio = audio.duration / targetDur;
+        audio.playbackRate = Math.min(1.55, Math.max(1.05, ratio));
+      }
+    };
     state.currentAudio = audio;
     applyVoiceDucking();
 
@@ -590,12 +598,9 @@
     });
   }
 
-  function enqueueAndPlayAudio(segIndex, audioUrl) {
-    // Keep queue max 2 items (drop oldest stale item if falling behind)
-    if (state.ttsPlayQueue.length >= 2) {
-      state.ttsPlayQueue.shift();
-    }
-    state.ttsPlayQueue.push({ segIndex, audioUrl });
+  function enqueueAndPlayAudio(segIndex, segDur, audioUrl) {
+    // Keep only the latest upcoming cue (max 1) so dubbing never drifts behind fast speakers
+    state.ttsPlayQueue = [{ segIndex, segDur, audioUrl }];
     playNextFromQueue();
   }
 
@@ -637,10 +642,15 @@
       if (!state.voiceEnabled || state.videoId !== requestedVideoId || video.paused) return;
 
       if (audioUrl) {
-        // Ignore if user has already moved way past this segment (> 3 lines behind)
+        // Ignore if user has already moved past this segment (> 1 line behind)
         const curSeg = findSegmentAtTime(video.currentTime);
-        if (!curSeg || curSeg.index - segIndex <= 2) {
-          enqueueAndPlayAudio(segIndex, audioUrl);
+        if (!curSeg || curSeg.index - segIndex <= 1) {
+          const segObj = state.segments[segIndex];
+          const nextSegObj = state.segments[segIndex + 1];
+          const segDur = nextSegObj
+            ? Math.max(1.2, nextSegObj.start - segObj.start)
+            : (segObj?.dur || 3.0);
+          enqueueAndPlayAudio(segIndex, segDur, audioUrl);
         }
         // After current line is ready, sequentially prefetch upcoming lines
         prefetchTtsAround(segIndex);

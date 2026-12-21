@@ -1,9 +1,81 @@
 /**
- * Runs in YouTube MAIN world to read fresh playerResponse & fetch timedtext with page cookies.
+ * Runs in YouTube MAIN world to read fresh playerResponse, capture signed /api/timedtext
+ * URLs (with `pot=` Proof-of-Origin tokens), and parse json3 / srv3 / legacy XML captions.
  */
 (function () {
   if (window.__YT_AI_LEARN_BRIDGE__) return;
   window.__YT_AI_LEARN_BRIDGE__ = true;
+
+  // Cache captured timedtext responses & URLs per videoId
+  const capturedUrls = new Map(); // videoId -> string[]
+  const capturedBodies = new Map(); // videoId -> string
+
+  function extractVideoIdFromUrl(urlStr) {
+    try {
+      const u = new URL(urlStr, window.location.origin);
+      return u.searchParams.get('v') || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function recordTimedTextUrl(urlStr, bodyText) {
+    if (!urlStr || !urlStr.includes('/api/timedtext')) return;
+    const vid = extractVideoIdFromUrl(urlStr);
+    if (!vid) return;
+
+    const list = capturedUrls.get(vid) || [];
+    if (!list.includes(urlStr)) {
+      list.unshift(urlStr);
+      capturedUrls.set(vid, list.slice(0, 6));
+    }
+    if (bodyText && bodyText.trim().length > 20) {
+      capturedBodies.set(vid, bodyText);
+    }
+  }
+
+  // Intercept window.fetch for YouTube's own timedtext requests (has valid `pot=` token)
+  try {
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = async function (...args) {
+        const res = await origFetch.apply(this, args);
+        try {
+          const reqUrl = typeof args[0] === 'string' ? args[0] : args[0]?.url || '';
+          if (reqUrl.includes('/api/timedtext')) {
+            res
+              .clone()
+              .text()
+              .then((txt) => recordTimedTextUrl(reqUrl, txt))
+              .catch(() => {});
+          }
+        } catch (_) {}
+        return res;
+      };
+    }
+  } catch (_) {}
+
+  // Intercept XMLHttpRequest for YouTube's own timedtext requests
+  try {
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+      try {
+        this.__ytalUrl = typeof url === 'string' ? url : String(url);
+      } catch (_) {}
+      return origOpen.call(this, method, url, ...rest);
+    };
+    XMLHttpRequest.prototype.send = function (...args) {
+      if (this.__ytalUrl && this.__ytalUrl.includes('/api/timedtext')) {
+        this.addEventListener('load', () => {
+          try {
+            recordTimedTextUrl(this.__ytalUrl, this.responseText || '');
+          } catch (_) {}
+        });
+      }
+      return origSend.apply(this, args);
+    };
+  } catch (_) {}
 
   function decodeHtmlEntities(str) {
     const txt = document.createElement('textarea');
@@ -32,18 +104,59 @@
   function parseXmlTranscript(xmlText) {
     const parser = new DOMParser();
     const doc = parser.parseFromString(xmlText, 'text/xml');
-    const nodes = Array.from(doc.querySelectorAll('text'));
     const segments = [];
-    for (const node of nodes) {
-      const start = parseFloat(node.getAttribute('start') || '0');
-      const dur = parseFloat(node.getAttribute('dur') || '2.5');
-      const text = decodeHtmlEntities(node.textContent || '')
-        .replace(/\s+/g, ' ')
-        .trim();
+
+    // Format 1: Legacy <text start="sec" dur="sec">...</text>
+    const textNodes = Array.from(doc.querySelectorAll('text'));
+    if (textNodes.length > 0) {
+      for (const node of textNodes) {
+        const start = parseFloat(node.getAttribute('start') || '0');
+        const dur = parseFloat(node.getAttribute('dur') || '2.5');
+        const text = decodeHtmlEntities(node.textContent || '')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!text) continue;
+        segments.push({ start, dur, text });
+      }
+      return segments;
+    }
+
+    // Format 2: SRV3 <p t="ms" d="ms"><s>word</s>...</p>
+    const pNodes = Array.from(doc.querySelectorAll('p'));
+    for (const node of pNodes) {
+      const tAttr = node.getAttribute('t');
+      if (tAttr === null) continue;
+      const start = parseFloat(tAttr || '0') / 1000;
+      const dur = parseFloat(node.getAttribute('d') || '2500') / 1000;
+      const sNodes = node.querySelectorAll('s');
+      const raw =
+        sNodes.length > 0
+          ? Array.from(sNodes)
+              .map((s) => s.textContent || '')
+              .join('')
+          : node.textContent || '';
+      const text = decodeHtmlEntities(raw).replace(/\s+/g, ' ').trim();
       if (!text) continue;
       segments.push({ start, dur, text });
     }
     return segments;
+  }
+
+  function parseAnyCaptionText(text) {
+    if (!text) return [];
+    const trimmed = text.trim();
+    if (!trimmed) return [];
+    if (trimmed.startsWith('{')) {
+      try {
+        return parseJson3(JSON.parse(trimmed));
+      } catch (_) {
+        return [];
+      }
+    }
+    if (trimmed.includes('<text') || trimmed.includes('<p ')) {
+      return parseXmlTranscript(trimmed);
+    }
+    return [];
   }
 
   function getPlayerResponse() {
@@ -69,7 +182,6 @@
 
   function pickBestTrack(tracks) {
     if (!Array.isArray(tracks) || tracks.length === 0) return null;
-    // Prefer manual English, then auto English, then manual any, then first available
     const manualEn = tracks.find((t) => t.languageCode?.startsWith('en') && t.kind !== 'asr');
     if (manualEn) return manualEn;
     const autoEn = tracks.find((t) => t.languageCode?.startsWith('en'));
@@ -79,13 +191,103 @@
     return tracks[0];
   }
 
+  function findTimedTextUrlsFromPerformance(videoId) {
+    const urls = [];
+    try {
+      const entries = performance.getEntriesByType('resource') || [];
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const name = entries[i].name || '';
+        if (name.includes('/api/timedtext') && (!videoId || name.includes(`v=${videoId}`))) {
+          if (!urls.includes(name)) urls.push(name);
+        }
+      }
+    } catch (_) {}
+    return urls;
+  }
+
+  function withFmt(urlStr, fmt) {
+    try {
+      const u = new URL(urlStr, window.location.origin);
+      u.searchParams.set('fmt', fmt);
+      return u.toString();
+    } catch (_) {
+      return urlStr;
+    }
+  }
+
+  function normalizeSegments(segments) {
+    return segments.map((s, idx) => ({
+      index: idx,
+      start: s.start,
+      dur: s.dur,
+      end: s.start + s.dur,
+      text: s.text
+    }));
+  }
+
+  async function tryFetchSegments(url) {
+    try {
+      const r = await fetch(url, { credentials: 'include' });
+      if (!r.ok) return [];
+      const text = await r.text();
+      return parseAnyCaptionText(text);
+    } catch (_) {
+      return [];
+    }
+  }
+
   async function fetchTranscriptForVideo(expectedVideoId) {
     const resp = getPlayerResponse();
     const videoId = resp?.videoDetails?.videoId || expectedVideoId;
     const title = resp?.videoDetails?.title || document.title.replace(/ - YouTube$/, '');
     const tracks = resp?.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
 
-    if (!tracks.length) {
+    // Strategy 1: Already captured live response body for this videoId
+    const cachedBody = capturedBodies.get(videoId);
+    if (cachedBody) {
+      const segs = parseAnyCaptionText(cachedBody);
+      if (segs.length) {
+        return { ok: true, videoId, title, language: 'captured', segments: normalizeSegments(segs) };
+      }
+    }
+
+    // Strategy 2: Build candidate URLs (captured + performance entries + playerResponse baseUrl)
+    const candidateUrls = [];
+    const addCandidate = (u) => {
+      if (u && !candidateUrls.includes(u)) candidateUrls.push(u);
+    };
+
+    for (const u of capturedUrls.get(videoId) || []) {
+      addCandidate(withFmt(u, 'json3'));
+      addCandidate(u);
+    }
+    for (const u of findTimedTextUrlsFromPerformance(videoId)) {
+      addCandidate(withFmt(u, 'json3'));
+      addCandidate(withFmt(u, 'srv3'));
+      addCandidate(u);
+    }
+
+    const track = pickBestTrack(tracks);
+    if (track?.baseUrl) {
+      addCandidate(withFmt(track.baseUrl, 'json3'));
+      addCandidate(withFmt(track.baseUrl, 'srv3'));
+      addCandidate(track.baseUrl);
+    }
+
+    for (const url of candidateUrls) {
+      const segs = await tryFetchSegments(url);
+      if (segs.length) {
+        return {
+          ok: true,
+          videoId,
+          title,
+          language: track?.languageCode || 'auto',
+          segments: normalizeSegments(segs)
+        };
+      }
+    }
+
+    if (!tracks.length && !candidateUrls.length) {
       return {
         ok: false,
         videoId,
@@ -94,61 +296,11 @@
       };
     }
 
-    const track = pickBestTrack(tracks);
-    if (!track || !track.baseUrl) {
-      return { ok: false, videoId, title, error: 'ไม่พบลิงก์คำบรรยายของคลิปนี้' };
-    }
-
-    // Try json3 first
-    let segments = [];
-    try {
-      const urlJson3 = track.baseUrl.includes('fmt=')
-        ? track.baseUrl
-        : `${track.baseUrl}&fmt=json3`;
-      const r = await fetch(urlJson3, { credentials: 'include' });
-      const text = await r.text();
-      if (text && text.trim().startsWith('{')) {
-        segments = parseJson3(JSON.parse(text));
-      } else if (text && text.includes('<text')) {
-        segments = parseXmlTranscript(text);
-      }
-    } catch (_) {}
-
-    // Fallback to raw baseUrl (XML)
-    if (!segments.length) {
-      try {
-        const r2 = await fetch(track.baseUrl, { credentials: 'include' });
-        const xml = await r2.text();
-        if (xml && xml.includes('<text')) {
-          segments = parseXmlTranscript(xml);
-        }
-      } catch (_) {}
-    }
-
-    if (!segments.length) {
-      return {
-        ok: false,
-        videoId,
-        title,
-        error: 'ไม่สามารถโหลดข้อความซับไตเติลจาก YouTube ได้ (ลองเปิดปุ่ม CC บนคลิปแล้วกดโหลดใหม่)'
-      };
-    }
-
-    // Merge tiny consecutive fragments slightly for smoother reading
-    const normalized = segments.map((s, idx) => ({
-      index: idx,
-      start: s.start,
-      dur: s.dur,
-      end: s.start + s.dur,
-      text: s.text
-    }));
-
     return {
-      ok: true,
+      ok: false,
       videoId,
       title,
-      language: track.languageCode || 'auto',
-      segments: normalized
+      error: 'YouTube บล็อกการดึงซับตรงๆ — กรุณากดปิด/เปิดปุ่ม CC บนคลิป 1 ครั้งแล้วลองใหม่'
     };
   }
 

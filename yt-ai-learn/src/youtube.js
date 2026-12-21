@@ -198,7 +198,7 @@
 
     if (!result.ok) {
       state.transcriptError = result.error || 'ดึงซับไตเติลไม่สำเร็จ';
-      updateStatusBadge('ไม่พบซับไตเติล', true);
+      updateStatusBadge(state.transcriptError, true);
       return false;
     }
 

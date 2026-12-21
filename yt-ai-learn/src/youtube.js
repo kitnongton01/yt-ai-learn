@@ -269,25 +269,27 @@
   }
 
   function findSegmentAtTime(t) {
-    // Binary search for current segment
-    let lo = 0;
-    let hi = state.segments.length - 1;
+    // Prefer the most recently started segment that still covers t (handles overlapping ASR cues cleanly)
     let match = null;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const seg = state.segments[mid];
-      if (t >= seg.start && t <= seg.end + 0.35) {
+    for (let i = 0; i < state.segments.length; i++) {
+      const seg = state.segments[i];
+      if (seg.start > t + 0.05) break;
+      if (t >= seg.start && t <= seg.end + 0.25) {
         match = seg;
-        break;
       }
-      if (t < seg.start) hi = mid - 1;
-      else lo = mid + 1;
     }
     return match;
   }
 
+  function syncNativeCaptionVisibility() {
+    const player = document.getElementById('movie_player');
+    if (!player) return;
+    player.classList.toggle('ytal-hide-native-cc', Boolean(state.dualSubEnabled && state.segments.length > 0));
+  }
+
   function renderCurrentSubtitle() {
     const overlay = document.getElementById('ytal-sub-overlay');
+    syncNativeCaptionVisibility();
     if (!overlay) return;
     const box = overlay.querySelector('.ytal-sub-box');
     const origEl = overlay.querySelector('.ytal-sub-orig');
@@ -307,7 +309,7 @@
       return;
     }
 
-    box.style.display = 'inline-block';
+    box.style.display = 'inline-flex';
     origEl.textContent = seg.text;
 
     const translated = state.translations[seg.index];
@@ -600,11 +602,12 @@
     state.loadingVideoId = null;
     state.transcriptError = null;
 
-    // Immediately hide stale subtitle box from previous video
+    // Immediately hide stale subtitle box from previous video & restore native CC until ready
     const subBox = document.querySelector('#ytal-sub-overlay .ytal-sub-box');
     if (subBox) {
       subBox.style.display = 'none';
     }
+    syncNativeCaptionVisibility();
 
     const outputEl = document.getElementById('ytal-output');
     if (outputEl) {

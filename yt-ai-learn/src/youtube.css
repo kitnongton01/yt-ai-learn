@@ -366,41 +366,59 @@
 }
 
 /* =========================================
+   Hide native YouTube CC while Dual Subtitle is active
+   (opacity: 0 keeps YouTube caption requests alive for pot= capture)
+   ========================================= */
+#movie_player.ytal-hide-native-cc .ytp-caption-window-container {
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+/* =========================================
    Dual Subtitle Overlay on YouTube Player
    ========================================= */
 #ytal-sub-overlay {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 62px;
+  bottom: 66px;
   z-index: 45;
-  text-align: center;
+  display: flex;
+  justify-content: center;
   pointer-events: none;
-  padding: 0 24px;
+  padding: 0 32px;
 }
 
 .ytal-sub-box {
-  display: inline-block;
-  max-width: 82%;
-  background: rgba(12, 12, 14, 0.82);
-  backdrop-filter: blur(4px);
-  border-radius: 8px;
-  padding: 8px 14px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: min(86%, 920px);
+  background: rgba(10, 10, 12, 0.84);
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  padding: 10px 18px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  text-align: center;
 }
 
 .ytal-sub-orig {
-  color: #e5e7eb;
-  font-size: 16px;
+  color: #f3f4f6;
+  font-size: clamp(14px, 1.35vw, 18px);
+  font-weight: 500;
   line-height: 1.35;
-  margin-bottom: 3px;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
 }
 
 .ytal-sub-trans {
   color: #fde047;
-  font-size: 19px;
-  font-weight: 600;
+  font-family: "Noto Sans Thai", "Sarabun", "Roboto", sans-serif;
+  font-size: clamp(17px, 1.65vw, 23px);
+  font-weight: 700;
   line-height: 1.4;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
 }
 
 .ytal-sub-loading {

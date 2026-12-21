@@ -174,11 +174,25 @@
     return buildTimestampedTranscript(near);
   }
 
-  function sendRuntimeMessage(msg) {
+  async function sendRuntimeMessage(msg) {
     if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
-      return Promise.reject(new Error('ส่วนขยายถูกอัปเดต/รีโหลดแล้ว กรุณากดรีเฟรชหน้าเว็บ (F5) 1 ครั้งครับ'));
+      throw new Error('ส่วนขยายถูกอัปเดต/รีโหลดแล้ว กรุณากดรีเฟรชหน้าเว็บ (F5) 1 ครั้งครับ');
     }
-    return chrome.runtime.sendMessage(msg);
+    try {
+      return await chrome.runtime.sendMessage(msg);
+    } catch (err) {
+      const m = err?.message || String(err);
+      if (/Receiving end does not exist/i.test(m)) {
+        // MV3 service worker may have just gone to sleep — retry once after waking it
+        await new Promise((r) => setTimeout(r, 250));
+        try {
+          return await chrome.runtime.sendMessage(msg);
+        } catch (_) {
+          throw new Error('ขาดการเชื่อมต่อกับส่วนขยาย กรุณากดรีเฟรชหน้า YouTube (F5) 1 ครั้งครับ');
+        }
+      }
+      throw err;
+    }
   }
 
   async function syncTargetLang() {

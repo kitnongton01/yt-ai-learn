@@ -17,6 +17,8 @@
     ttsVoice: 'th-TH-NiwatNeural', // 'th-TH-NiwatNeural' (male) | 'th-TH-PremwadeeNeural' (female)
     currentAudio: null,
     ttsRequestSeq: 0,
+    ttsAudioCache: new Map(), // key -> dataUrl
+    ttsPrefetchInFlight: new Set(),
     lastSpokenIndex: -1,
     savedVolume: null,
     activeTab: 'summary', // 'summary' | 'explain' | 'ask'
@@ -290,6 +292,10 @@
       if (resp?.ok && resp.translations) {
         Object.assign(state.translations, resp.translations);
         state.lastError = null;
+        // Pre-fetch Edge TTS audio for the upcoming lines immediately
+        if (state.voiceEnabled) {
+          prefetchTtsAround(Math.max(0, startIndex - 1));
+        }
         // If AI skipped some line(s) in this batch, wait 4s before retrying them
         const stillMissing = missing.some((s) => !state.translations[s.index]);
         if (stillMissing) {
@@ -389,7 +395,7 @@
 
   function handleSeeked() {
     state.lastSpokenIndex = -1;
-    stopVoice();
+    stopVoice(state.voiceEnabled);
     if (state.seekTimer) clearTimeout(state.seekTimer);
     // Debounce rapid scrubbing so we don't burn RPM quota mid-drag
     state.seekTimer = setTimeout(() => {
@@ -399,7 +405,11 @@
   }
 
   function handlePause() {
-    stopVoice();
+    stopVoice(false);
+  }
+
+  function handlePlay() {
+    applyVoiceDucking();
   }
 
   function attachVideoListener() {
@@ -409,6 +419,7 @@
     video.addEventListener('timeupdate', renderCurrentSubtitle);
     video.addEventListener('seeked', handleSeeked);
     video.addEventListener('pause', handlePause);
+    video.addEventListener('play', handlePlay);
   }
 
   // =========================================================================
@@ -432,6 +443,26 @@
     );
   }
 
+  function getActiveTtsVoice() {
+    if (state.targetLang === 'ไทย') return state.ttsVoice;
+    if (state.targetLang === '日本語') return 'ja-JP-KeitaNeural';
+    return 'en-US-AndrewNeural';
+  }
+
+  function applyVoiceDucking() {
+    const video = getVideoElement();
+    if (!video) return;
+    if (state.voiceEnabled && !video.paused) {
+      if (state.savedVolume === null) {
+        state.savedVolume = video.volume;
+      }
+      // Keep original video audio softly at 6% continuously (no pumping or clashing!)
+      video.volume = Math.min(state.savedVolume, 0.06);
+    } else {
+      restoreVideoVolume();
+    }
+  }
+
   function restoreVideoVolume() {
     const video = getVideoElement();
     if (video && state.savedVolume !== null) {
@@ -442,7 +473,7 @@
     }
   }
 
-  function stopVoice() {
+  function stopVoice(keepDucking = false) {
     state.ttsRequestSeq++;
     if (state.currentAudio) {
       try {
@@ -456,7 +487,48 @@
         window.speechSynthesis.cancel();
       } catch (_) {}
     }
-    restoreVideoVolume();
+    if (!keepDucking) {
+      restoreVideoVolume();
+    }
+  }
+
+  async function fetchTtsAudioUrl(text, voice) {
+    const cacheKey = `${voice}|${text}`;
+    if (state.ttsAudioCache.has(cacheKey)) {
+      return state.ttsAudioCache.get(cacheKey);
+    }
+    const resp = await sendRuntimeMessage({
+      type: 'SYNTHESIZE_TTS',
+      text,
+      voice,
+      rate: '+8%',
+      volume: '+20%'
+    });
+    if (resp?.ok && resp.audioUrl) {
+      if (state.ttsAudioCache.size >= 80) {
+        const oldest = state.ttsAudioCache.keys().next().value;
+        state.ttsAudioCache.delete(oldest);
+      }
+      state.ttsAudioCache.set(cacheKey, resp.audioUrl);
+      return resp.audioUrl;
+    }
+    return null;
+  }
+
+  function prefetchTtsAround(segIndex) {
+    if (!state.voiceEnabled) return;
+    const voice = getActiveTtsVoice();
+    for (let offset = 1; offset <= 3; offset++) {
+      const nextIdx = segIndex + offset;
+      const tr = state.translations[nextIdx];
+      if (!tr) continue;
+      const cacheKey = `${voice}|${tr}`;
+      if (state.ttsAudioCache.has(cacheKey) || state.ttsPrefetchInFlight.has(cacheKey)) continue;
+      state.ttsPrefetchInFlight.add(cacheKey);
+      fetchTtsAudioUrl(tr, voice)
+        .catch(() => {})
+        .finally(() => state.ttsPrefetchInFlight.delete(cacheKey));
+    }
   }
 
   function speakWithBrowserFallback(text, video) {
@@ -470,21 +542,12 @@
       utter.rate = 1.1;
       utter.pitch = 1.0;
 
-      if (state.savedVolume === null) {
-        state.savedVolume = video.volume;
-      }
-      utter.onstart = () => {
-        if (state.voiceEnabled && state.savedVolume !== null) {
-          video.volume = Math.min(state.savedVolume, 0.15);
-        }
-      };
-      utter.onend = () => restoreVideoVolume();
-      utter.onerror = () => restoreVideoVolume();
+      applyVoiceDucking();
+      utter.onend = () => applyVoiceDucking();
+      utter.onerror = () => applyVoiceDucking();
 
       window.speechSynthesis.speak(utter);
-    } catch (_) {
-      restoreVideoVolume();
-    }
+    } catch (_) {}
   }
 
   async function speakSubtitle(segIndex, text) {
@@ -495,50 +558,36 @@
     if (!video || video.paused) return;
 
     state.lastSpokenIndex = segIndex;
-    stopVoice();
-    const mySeq = state.ttsRequestSeq;
+    applyVoiceDucking();
+    // Always kick off prefetch for upcoming 3 lines immediately
+    prefetchTtsAround(segIndex);
+
+    const mySeq = ++state.ttsRequestSeq;
+    const voice = getActiveTtsVoice();
 
     // 1. Prefer Microsoft Edge TTS (via Rust Server) — natural, crisp Thai voice!
     try {
-      const voice =
-        state.targetLang === 'ไทย'
-          ? state.ttsVoice
-          : state.targetLang === '日本語'
-            ? 'ja-JP-KeitaNeural'
-            : 'en-US-AndrewNeural';
-
-      const resp = await sendRuntimeMessage({
-        type: 'SYNTHESIZE_TTS',
-        text,
-        voice,
-        rate: '+5%',
-        volume: '+15%'
-      });
-
+      const audioUrl = await fetchTtsAudioUrl(text, voice);
       if (mySeq !== state.ttsRequestSeq || !state.voiceEnabled || video.paused) return;
 
-      if (resp?.ok && resp.audioUrl) {
-        const audio = new Audio(resp.audioUrl);
-        state.currentAudio = audio;
-        if (state.savedVolume === null) {
-          state.savedVolume = video.volume;
+      if (audioUrl) {
+        // Stop previous audio only when new audio is actually ready (no dead silence gap!)
+        if (state.currentAudio) {
+          try {
+            state.currentAudio.pause();
+            state.currentAudio.src = '';
+          } catch (_) {}
         }
-        audio.onplay = () => {
-          if (state.voiceEnabled && state.savedVolume !== null) {
-            video.volume = Math.min(state.savedVolume, 0.15);
-          }
-        };
+        const audio = new Audio(audioUrl);
+        state.currentAudio = audio;
         audio.onended = () => {
           if (state.currentAudio === audio) state.currentAudio = null;
-          restoreVideoVolume();
+          applyVoiceDucking();
         };
         audio.onerror = () => {
           if (state.currentAudio === audio) state.currentAudio = null;
-          restoreVideoVolume();
         };
-        await audio.play().catch(() => {
-          restoreVideoVolume();
-        });
+        await audio.play().catch(() => {});
         return;
       }
     } catch (_) {

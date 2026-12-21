@@ -454,6 +454,10 @@ ${trimmedTranscript}`;
   return callLLM({ systemPrompt, userPrompt, temperature: 0.3 });
 }
 
+chrome.runtime.onInstalled?.addListener(() => {
+  console.log('[YT AI Learn] Service worker installed/updated');
+});
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
     try {

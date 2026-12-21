@@ -16,8 +16,7 @@
     "https://openrouter.ai/*"
   ],
   "background": {
-    "service_worker": "src/background.js",
-    "type": "module"
+    "service_worker": "src/background.js"
   },
   "action": {
     "default_popup": "src/popup.html",

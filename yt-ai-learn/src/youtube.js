@@ -180,20 +180,21 @@
     if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
       throw new Error('ส่วนขยายถูกอัปเดต/รีโหลดแล้ว กรุณากดรีเฟรชหน้าเว็บ (F5) 1 ครั้งครับ');
     }
-    try {
-      return await chrome.runtime.sendMessage(msg);
-    } catch (err) {
-      const m = err?.message || String(err);
-      if (/Receiving end does not exist/i.test(m)) {
-        // MV3 service worker may have just gone to sleep — retry once after waking it
-        await new Promise((r) => setTimeout(r, 250));
-        try {
-          return await chrome.runtime.sendMessage(msg);
-        } catch (_) {
-          throw new Error('ขาดการเชื่อมต่อกับส่วนขยาย กรุณากดรีเฟรชหน้า YouTube (F5) 1 ครั้งครับ');
+    const delays = [300, 600];
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        return await chrome.runtime.sendMessage(msg);
+      } catch (err) {
+        const m = err?.message || String(err);
+        if (/Receiving end does not exist/i.test(m) && attempt < delays.length) {
+          await new Promise((r) => setTimeout(r, delays[attempt]));
+          continue;
         }
+        if (/Receiving end does not exist/i.test(m)) {
+          throw new Error('ขาดการเชื่อมต่อกับ Service Worker — กรุณาไปที่ chrome://extensions/ กดรีโหลด (↻) ที่ YT AI Learn แล้วรีเฟรชหน้านี้ครับ');
+        }
+        throw err;
       }
-      throw err;
     }
   }
 

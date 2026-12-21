@@ -229,6 +229,14 @@ function extractJsonArray(raw) {
   return null;
 }
 
+const FOREIGN_SE_ASIA_RE = /[\u1000-\u109F\uAA60-\uAA7F\uA9E0-\uA9FF\u0E80-\u0EFF\u1780-\u17FF]+/g;
+
+function sanitizeThaiLeak(text, targetLang) {
+  if (targetLang !== 'ไทย' || typeof text !== 'string') return text;
+  // Strip accidental Burmese / Lao / Khmer script leaks sometimes emitted by lite LLMs
+  return text.replace(FOREIGN_SE_ASIA_RE, '').replace(/\s{2,}/g, ' ').trim();
+}
+
 /**
  * Batch translate subtitle lines using JSON array output for reliable 1:1 mapping
  */
@@ -265,6 +273,7 @@ async function translateSubtitleBatch({ videoId, lines }) {
   const systemPrompt = `คุณคือนักแปลซับไตเติลวิดีโอมืออาชีพ แปลข้อความแต่ละรายการเป็นภาษา${targetLang}แบบตรงต่อรายการ (1:1)
 กฎสำคัญ:
 - แต่ละรายการ "i" ต้องแปลเฉพาะข้อความ "t" ของตัวเองเท่านั้น ห้ามนำความหมายจากบรรทัดก่อนหน้าหรือถัดไปมาสลับ/ย้ายข้ามบรรทัด
+- เมื่อแปลเป็นภาษาไทย ต้องใช้ตัวอักษรไทยเท่านั้น ห้ามมีตัวอักษรพม่า ลาว เขมร หรือภาษาอื่นปนเด็ดขาด (ยกเว้นชื่อเฉพาะภาษาอังกฤษ)
 - แปลให้เป็นธรรมชาติ กระชับ อ่านง่าย
 - ตอบกลับเป็น JSON Array เท่านั้น ห้ามมีข้อความอื่นนอก JSON รูปแบบ: [{"i": หมายเลขเดิม, "tr": "คำแปล"}]`;
 
@@ -281,9 +290,10 @@ async function translateSubtitleBatch({ videoId, lines }) {
   }
   for (const row of parsed) {
     if (typeof row?.i === 'number' && typeof row?.tr === 'string') {
+      const cleanTr = sanitizeThaiLeak(row.tr, targetLang);
       const cacheKey = `${videoId}:${targetLang}:${row.i}`;
-      translationCache.set(cacheKey, row.tr);
-      result[row.i] = row.tr;
+      translationCache.set(cacheKey, cleanTr);
+      result[row.i] = cleanTr;
     }
   }
 
@@ -346,9 +356,10 @@ async function translateWebBatch({ siteKey, context, items }) {
 
   for (const row of parsed) {
     if (typeof row?.id === 'string' && typeof row?.tr === 'string') {
+      const cleanTr = sanitizeThaiLeak(row.tr, targetLang);
       const ck = idToCacheKey.get(row.id);
-      if (ck) webTranslationCache.set(ck, row.tr);
-      result[row.id] = row.tr;
+      if (ck) webTranslationCache.set(ck, cleanTr);
+      result[row.id] = cleanTr;
     }
   }
 

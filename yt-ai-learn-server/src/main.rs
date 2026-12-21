@@ -173,6 +173,25 @@ fn extract_json_array(raw: &str) -> Option<&str> {
     None
 }
 
+fn sanitize_thai_leak(text: &str, target_lang: &str) -> String {
+    if target_lang != "ไทย" {
+        return text.to_string();
+    }
+    text.chars()
+        .filter(|&c| {
+            let code = c as u32;
+            // Remove stray Myanmar, Myanmar Extended, Lao, and Khmer script leaks
+            !((0x1000..=0x109F).contains(&code)
+                || (0xAA60..=0xAA7F).contains(&code)
+                || (0xA9E0..=0xA9FF).contains(&code)
+                || (0x0E80..=0x0EFF).contains(&code)
+                || (0x1780..=0x17FF).contains(&code))
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 async fn translate_batch(
     State(state): State<Arc<AppState>>,
     Json(req): Json<TranslateBatchRequest>,
@@ -199,7 +218,7 @@ async fn translate_batch(
     }
 
     let system_prompt = format!(
-        "คุณคือนักแปลซับไตเติลวิดีโอมืออาชีพ แปลข้อความแต่ละรายการเป็นภาษา{}แบบตรงต่อรายการ (1:1)\nกฎสำคัญ:\n- แต่ละรายการ \"i\" ต้องแปลเฉพาะข้อความ \"t\" ของตัวเองเท่านั้น ห้ามนำความหมายจากบรรทัดก่อนหน้าหรือถัดไปมาสลับ/ย้ายข้ามบรรทัด\n- แปลให้เป็นธรรมชาติ กระชับ อ่านง่าย\n- ตอบกลับเป็น JSON Array เท่านั้น ห้ามมีข้อความอื่นนอก JSON รูปแบบ: [{{\"i\": หมายเลขเดิม, \"tr\": \"คำแปล\"}}]",
+        "คุณคือนักแปลซับไตเติลวิดีโอมืออาชีพ แปลข้อความแต่ละรายการเป็นภาษา{}แบบตรงต่อรายการ (1:1)\nกฎสำคัญ:\n- แต่ละรายการ \"i\" ต้องแปลเฉพาะข้อความ \"t\" ของตัวเองเท่านั้น ห้ามนำความหมายจากบรรทัดก่อนหน้าหรือถัดไปมาสลับ/ย้ายข้ามบรรทัด\n- เมื่อแปลเป็นภาษาไทย ต้องใช้ตัวอักษรไทยเท่านั้น ห้ามมีตัวอักษรพม่า ลาว เขมร หรือภาษาอื่นปนเด็ดขาด (ยกเว้นชื่อเฉพาะภาษาอังกฤษ)\n- แปลให้เป็นธรรมชาติ กระชับ อ่านง่าย\n- ตอบกลับเป็น JSON Array เท่านั้น ห้ามมีข้อความอื่นนอก JSON รูปแบบ: [{{\"i\": หมายเลขเดิม, \"tr\": \"คำแปล\"}}]",
         req.target_lang
     );
     let user_prompt = serde_json::to_string(&missing).unwrap_or_else(|_| "[]".to_string());
@@ -235,8 +254,9 @@ async fn translate_batch(
     match serde_json::from_str::<Vec<Row>>(json_slice) {
         Ok(rows) => {
             for row in rows {
-                cached.insert(row.i, row.tr.clone());
-                result.insert(row.i, row.tr);
+                let clean_tr = sanitize_thai_leak(&row.tr, &req.target_lang);
+                cached.insert(row.i, clean_tr.clone());
+                result.insert(row.i, clean_tr);
             }
             storage::save_subtitle_cache(
                 &state.config.cache_dir,
@@ -427,10 +447,11 @@ async fn translate_web(
     match serde_json::from_str::<Vec<Row>>(json_slice) {
         Ok(rows) => {
             for row in rows {
+                let clean_tr = sanitize_thai_leak(&row.tr, &req.target_lang);
                 if let Some(hash) = id_to_hash.get(&row.id) {
-                    cached.insert(hash.clone(), row.tr.clone());
+                    cached.insert(hash.clone(), clean_tr.clone());
                 }
-                result.insert(row.id, row.tr);
+                result.insert(row.id, clean_tr);
             }
             storage::save_web_cache(
                 &state.config.cache_dir,

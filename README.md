@@ -59,7 +59,7 @@ yt-ai-learn/
 
 ## AI Providers Supported
 
-- **Google Gemini** — Native REST API (`x-goog-api-key`), compatible with both `AQ.*` and `AIza*` keys (default model: `gemini-2.5-flash`).
+- **Google Gemini** — Native REST API (`x-goog-api-key`), compatible with both `AQ.*` and `AIza*` keys (default model: `gemini-3.5-flash-lite`).
 - **OpenAI-Compatible Endpoints** — Ollama, OpenRouter, LM Studio, DeepSeek, OpenAI.
 
 ---

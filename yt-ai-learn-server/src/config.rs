@@ -21,7 +21,7 @@ impl AppConfig {
         let provider = env::var("AI_PROVIDER").unwrap_or_else(|_| "gemini".to_string());
         let gemini_api_key = env::var("GEMINI_API_KEY").unwrap_or_default();
         let gemini_model =
-            env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-2.5-flash".to_string());
+            env::var("GEMINI_MODEL").unwrap_or_else(|_| "gemini-3.5-flash-lite".to_string());
 
         let openai_base_url = env::var("OPENAI_BASE_URL")
             .unwrap_or_else(|_| "http://localhost:11434/v1".to_string());

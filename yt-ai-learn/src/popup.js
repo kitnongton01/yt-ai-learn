@@ -31,8 +31,8 @@ function updateProviderUI() {
   apiKeyHintEl.textContent = isCompat ? '(เว้นว่างได้ถ้าใช้ Ollama)' : '(รองรับทั้ง AQ.* และ AIza*)';
   if (isCompat && (!modelEl.value || modelEl.value.startsWith('gemini'))) {
     modelEl.value = 'qwen2.5:7b';
-  } else if (providerEl.value === 'gemini' && (!modelEl.value || !modelEl.value.startsWith('gemini'))) {
-    modelEl.value = 'gemini-2.5-flash';
+  } else if (providerEl.value === 'gemini' && (!modelEl.value || !modelEl.value.startsWith('gemini') || modelEl.value === 'gemini-2.5-flash')) {
+    modelEl.value = 'gemini-3.5-flash-lite';
   }
 }
 
@@ -42,7 +42,7 @@ function readForm() {
     rustServerUrl: rustServerUrlEl.value.trim() || 'http://127.0.0.1:8787',
     baseUrl: baseUrlEl.value.trim() || 'http://localhost:11434/v1',
     apiKey: apiKeyEl.value.trim(),
-    model: modelEl.value.trim() || (providerEl.value === 'gemini' ? 'gemini-2.5-flash' : 'qwen2.5:7b'),
+    model: modelEl.value.trim() || (providerEl.value === 'gemini' ? 'gemini-3.5-flash-lite' : 'qwen2.5:7b'),
     targetLang: targetLangEl.value
   };
 }
@@ -54,7 +54,8 @@ async function init() {
     rustServerUrlEl.value = resp.settings.rustServerUrl || 'http://127.0.0.1:8787';
     baseUrlEl.value = resp.settings.baseUrl || 'http://localhost:11434/v1';
     apiKeyEl.value = resp.settings.apiKey || '';
-    modelEl.value = resp.settings.model || 'gemini-2.5-flash';
+    const savedModel = resp.settings.model || 'gemini-3.5-flash-lite';
+    modelEl.value = savedModel === 'gemini-2.5-flash' ? 'gemini-3.5-flash-lite' : savedModel;
     targetLangEl.value = resp.settings.targetLang || 'ไทย';
     updateProviderUI();
   }

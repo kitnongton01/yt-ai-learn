@@ -58,7 +58,7 @@ Edit `.env`:
 ```env
 AI_PROVIDER=gemini
 GEMINI_API_KEY=your_api_key_here
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
 
 # Optional: switch to Ollama / OpenRouter / OpenAI
 # AI_PROVIDER=openai_compat

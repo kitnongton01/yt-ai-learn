@@ -2,7 +2,7 @@ const DEFAULT_SETTINGS = {
   provider: 'rust_server', // 'rust_server' | 'gemini' | 'openai_compat'
   rustServerUrl: 'http://127.0.0.1:8787',
   apiKey: '',
-  model: 'gemini-2.5-flash',
+  model: 'gemini-3.5-flash-lite',
   baseUrl: 'http://localhost:11434/v1',
   targetLang: 'ไทย'
 };
@@ -24,7 +24,7 @@ async function callGemini({ apiKey, model, systemPrompt, userPrompt, temperature
     throw new Error('ยังไม่ได้ใส่ Gemini API Key (กดที่ไอคอนส่วนขยายเพื่อตั้งค่า)');
   }
 
-  const cleanModel = (model || 'gemini-2.5-flash').trim().replace(/^models\//, '');
+  const cleanModel = (model || 'gemini-3.5-flash-lite').trim().replace(/^models\//, '');
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`;
 
   const body = {

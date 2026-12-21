@@ -1,0 +1,383 @@
+const DEFAULT_SETTINGS = {
+  provider: 'rust_server', // 'rust_server' | 'gemini' | 'openai_compat'
+  rustServerUrl: 'http://127.0.0.1:8787',
+  apiKey: '',
+  model: 'gemini-2.5-flash',
+  baseUrl: 'http://localhost:11434/v1',
+  targetLang: 'ไทย'
+};
+
+// In-memory cache for translated subtitle batches during the service worker session
+const translationCache = new Map();
+
+async function getSettings() {
+  const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
+  return { ...DEFAULT_SETTINGS, ...stored };
+}
+
+/**
+ * Call Gemini Native REST API (supports both AQ.* Auth keys and AIza* keys via x-goog-api-key header)
+ */
+async function callGemini({ apiKey, model, systemPrompt, userPrompt, temperature = 0.3 }) {
+  if (!apiKey || !apiKey.trim()) {
+    throw new Error('ยังไม่ได้ใส่ Gemini API Key (กดที่ไอคอนส่วนขยายเพื่อตั้งค่า)');
+  }
+
+  const cleanModel = (model || 'gemini-2.5-flash').trim().replace(/^models\//, '');
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`;
+
+  const body = {
+    contents: [
+      {
+        role: 'user',
+        parts: [{ text: userPrompt }]
+      }
+    ],
+    generationConfig: {
+      temperature
+    }
+  };
+
+  if (systemPrompt) {
+    body.systemInstruction = {
+      parts: [{ text: systemPrompt }]
+    };
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey.trim()
+    },
+    body: JSON.stringify(body)
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const errMsg = data?.error?.message || `HTTP ${res.status} ${res.statusText}`;
+    throw new Error(`Gemini API Error: ${errMsg}`);
+  }
+
+  const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+  if (!text.trim()) {
+    throw new Error('Gemini ไม่ได้ส่งข้อความกลับมา (อาจติด safety filter หรือโมเดลไม่รองรับ)');
+  }
+  return text.trim();
+}
+
+/**
+ * Call OpenAI-Compatible API (Ollama, OpenRouter, DeepSeek, OpenAI, LM Studio)
+ */
+async function callOpenAICompat({ apiKey, model, baseUrl, systemPrompt, userPrompt, temperature = 0.3 }) {
+  const cleanBase = (baseUrl || 'http://localhost:11434/v1').trim().replace(/\/+$/, '');
+  const url = `${cleanBase}/chat/completions`;
+
+  const messages = [];
+  if (systemPrompt) {
+    messages.push({ role: 'system', content: systemPrompt });
+  }
+  messages.push({ role: 'user', content: userPrompt });
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey && apiKey.trim()) {
+    headers['Authorization'] = `Bearer ${apiKey.trim()}`;
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: (model || 'qwen2.5:7b').trim(),
+      messages,
+      temperature
+    })
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const errMsg = data?.error?.message || `HTTP ${res.status} ${res.statusText}`;
+    throw new Error(`API Error: ${errMsg}`);
+  }
+
+  const text = data?.choices?.[0]?.message?.content || '';
+  if (!text.trim()) {
+    throw new Error('ไม่ได้รับข้อความตอบกลับจากโมเดล');
+  }
+  return text.trim();
+}
+
+async function callLLM({ systemPrompt, userPrompt, temperature = 0.3, overrideSettings = null }) {
+  const settings = overrideSettings ? { ...(await getSettings()), ...overrideSettings } : await getSettings();
+  if (settings.provider === 'openai_compat') {
+    return callOpenAICompat({
+      apiKey: settings.apiKey,
+      model: settings.model,
+      baseUrl: settings.baseUrl,
+      systemPrompt,
+      userPrompt,
+      temperature
+    });
+  }
+  return callGemini({
+    apiKey: settings.apiKey,
+    model: settings.model,
+    systemPrompt,
+    userPrompt,
+    temperature
+  });
+}
+
+async function callRustServer(baseUrl, path, payload) {
+  const cleanBase = (baseUrl || 'http://127.0.0.1:8787').trim().replace(/\/+$/, '');
+  const res = await fetch(`${cleanBase}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  }).catch(() => {
+    throw new Error(`ติดต่อ Rust Server (${cleanBase}) ไม่ได้ — กรุณารัน cargo run ใน yt-ai-learn-server ก่อน`);
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data?.ok === false) {
+    throw new Error(data?.error || `Rust Server Error (HTTP ${res.status})`);
+  }
+  return data;
+}
+
+function extractJsonArray(raw) {
+  const trimmed = (raw || '').trim();
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) return parsed;
+    } catch (_) {}
+  }
+
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] !== '[') continue;
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    for (let j = i; j < raw.length; j++) {
+      const ch = raw[j];
+      if (inStr) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inStr = false;
+        }
+      } else if (ch === '"') {
+        inStr = true;
+      } else if (ch === '[') {
+        depth++;
+      } else if (ch === ']') {
+        depth--;
+        if (depth === 0) {
+          const candidate = raw.slice(i, j + 1);
+          try {
+            const parsed = JSON.parse(candidate);
+            if (Array.isArray(parsed)) return parsed;
+          } catch (_) {}
+          break;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Batch translate subtitle lines using JSON array output for reliable 1:1 mapping
+ */
+async function translateSubtitleBatch({ videoId, lines }) {
+  const settings = await getSettings();
+  const targetLang = settings.targetLang || 'ไทย';
+
+  if (settings.provider === 'rust_server') {
+    const data = await callRustServer(settings.rustServerUrl, '/api/translate-batch', {
+      videoId,
+      targetLang,
+      lines
+    });
+    return data.translations || {};
+  }
+
+  const result = {};
+  const toTranslate = [];
+
+  for (const item of lines) {
+    const cacheKey = `${videoId}:${targetLang}:${item.index}`;
+    if (translationCache.has(cacheKey)) {
+      result[item.index] = translationCache.get(cacheKey);
+    } else {
+      toTranslate.push(item);
+    }
+  }
+
+  if (toTranslate.length === 0) {
+    return result;
+  }
+
+  const payload = toTranslate.map((x) => ({ i: x.index, t: x.text }));
+  const systemPrompt = `คุณคือนักแปลซับไตเติลวิดีโอมืออาชีพ แปลข้อความต่อไปนี้เป็นภาษา${targetLang}ให้เป็นธรรมชาติ กระชับ อ่านง่าย เหมาะกับการเป็นซับไตเติล
+ตอบกลับเป็น JSON Array เท่านั้น ห้ามมีข้อความอื่นนอก JSON รูปแบบ: [{"i": หมายเลขเดิม, "tr": "คำแปล"}]`;
+
+  const raw = await callLLM({
+    systemPrompt,
+    userPrompt: JSON.stringify(payload),
+    temperature: 0.2
+  });
+
+  // Extract first valid balanced JSON array (handles markdown fences & trailing notes)
+  const parsed = extractJsonArray(raw);
+  if (!parsed) {
+    throw new Error('AI ตอบกลับรูปแบบซับไตเติลไม่ถูกต้อง กรุณาลองใหม่');
+  }
+  for (const row of parsed) {
+    if (typeof row?.i === 'number' && typeof row?.tr === 'string') {
+      const cacheKey = `${videoId}:${targetLang}:${row.i}`;
+      translationCache.set(cacheKey, row.tr);
+      result[row.i] = row.tr;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Summarize, Explain, or Answer questions about the YouTube video
+ */
+async function handleVideoAI({ videoId, mode, title, transcriptText, question, currentTimeLabel, localContext }) {
+  const settings = await getSettings();
+  const targetLang = settings.targetLang || 'ไทย';
+
+  if (settings.provider === 'rust_server') {
+    const data = await callRustServer(settings.rustServerUrl, '/api/video-ai', {
+      videoId: videoId || '',
+      mode,
+      title,
+      transcriptText,
+      question: question || '',
+      currentTimeLabel: currentTimeLabel || '',
+      localContext: localContext || '',
+      targetLang
+    });
+    return data.answer;
+  }
+
+  // Cap transcript length safely for fast & reliable responses
+  const maxChars = 48000;
+  const trimmedTranscript =
+    transcriptText.length > maxChars
+      ? transcriptText.slice(0, maxChars) + '\n...[ตัดทอนเนื้อหาส่วนท้ายเนื่องจากคลิปยาวมาก]'
+      : transcriptText;
+
+  if (mode === 'summary') {
+    const systemPrompt = `คุณคือผู้ช่วยการเรียนรู้บน YouTube ตอบเป็นภาษา${targetLang}เสมอ ใช้ Markdown ที่อ่านง่าย กระชับ ชัดเจน
+เวลาอ้างอิงช่วงเวลาในคลิป ให้ใส่รูปแบบ [MM:SS] หรือ [HH:MM:SS] เสมอเพื่อให้ผู้ใช้คลิกข้ามไปช่วงนั้นได้`;
+    const userPrompt = `ช่วยสรุปคลิป YouTube นี้ให้เข้าใจง่าย:
+ชื่อคลิป: ${title}
+
+โครงสร้างที่ต้องการ:
+1. **ภาพรวม (TL;DR)** — 2-3 ประโยค
+2. **ประเด็นสำคัญ (Key Takeaways)** — แบ่งเป็นข้อย่อย พร้อมใส่ไทม์สแตมป์ [MM:SS]
+3. **สิ่งที่นำไปใช้ต่อได้** — 2-3 ข้อสั้นๆ
+
+Transcript พร้อมเวลา:
+${trimmedTranscript}`;
+
+    return callLLM({ systemPrompt, userPrompt, temperature: 0.3 });
+  }
+
+  if (mode === 'explain') {
+    const systemPrompt = `คุณคือติวเตอร์ที่เก่งเรื่องอธิบายเรื่องยากให้เข้าใจง่าย ตอบเป็นภาษา${targetLang}
+อธิบายคำศัพท์เทคนิค แนวคิดหลัก และเปรียบเทียบกับตัวอย่างในชีวิตจริงเพื่อให้ผู้เรียนเข้าใจลึกซึ้ง ใส่ไทม์สแตมป์ [MM:SS] ประกอบเมื่ออ้างอิงช่วงในคลิป`;
+    const userPrompt = `ช่วยอธิบายเนื้อหาและแนวคิดสำคัญในคลิปนี้ให้เข้าใจง่ายเหมือนติวเตอร์สอนตัวต่อตัว:
+ชื่อคลิป: ${title}
+
+โครงสร้างที่ต้องการ:
+1. **แก่นหลักที่คลิปนี้กำลังสอนคืออะไร**
+2. **อธิบายศัพท์เทคนิค / แนวคิดยากๆ** (อธิบายภาษาคนทั่วไป + ยกตัวอย่างประกอบ)
+3. **จุดที่คนมักเข้าใจผิด หรือควรสังเกตเป็นพิเศษ**
+
+Transcript พร้อมเวลา:
+${trimmedTranscript}`;
+
+    return callLLM({ systemPrompt, userPrompt, temperature: 0.4 });
+  }
+
+  if (mode === 'explain_now') {
+    const systemPrompt = `คุณคือติวเตอร์ส่วนตัว ตอบเป็นภาษา${targetLang}ให้กระชับ ชัดเจน และเข้าใจง่าย`;
+    const userPrompt = `ผู้ใช้กำลังดูคลิป "${title}" อยู่ที่เวลา [${currentTimeLabel}] และอยากให้ช่วยอธิบายช่วงนี้ให้เข้าใจง่ายขึ้น
+
+บทพูดรอบๆ ช่วงเวลาที่กำลังดู:
+${localContext || trimmedTranscript.slice(0, 4000)}
+
+ช่วยอธิบายว่าผู้พูดกำลังสื่อถึงอะไรในจังหวะนี้ แปลศัพท์ยาก/บริบท และยกตัวอย่างสั้นๆ ให้เห็นภาพครับ`;
+
+    return callLLM({ systemPrompt, userPrompt, temperature: 0.4 });
+  }
+
+  // mode === 'ask'
+  const systemPrompt = `คุณคือติวเตอร์ผู้ช่วยตอบคำถามจากคลิป YouTube ตอบเป็นภาษา${targetLang}โดยอ้างอิงจาก Transcript ของคลิปเป็นหลัก หากต้องเสริมความรู้พื้นฐานให้บอกชัดเจน และใส่ไทม์สแตมป์ [MM:SS] เมื่ออ้างถึงช่วงในคลิป`;
+  const userPrompt = `ชื่อคลิป: ${title}
+เวลาที่ผู้ใช้กำลังดู: [${currentTimeLabel || '00:00'}]
+
+คำถามของผู้ใช้:
+${question}
+
+Transcript ของคลิป:
+${trimmedTranscript}`;
+
+  return callLLM({ systemPrompt, userPrompt, temperature: 0.3 });
+}
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  (async () => {
+    try {
+      if (msg.type === 'GET_SETTINGS') {
+        const settings = await getSettings();
+        sendResponse({ ok: true, settings });
+        return;
+      }
+
+      if (msg.type === 'TEST_CONNECTION') {
+        const merged = { ...(await getSettings()), ...(msg.settings || {}) };
+        if (merged.provider === 'rust_server') {
+          const data = await callRustServer(merged.rustServerUrl, '/api/test', {});
+          sendResponse({ ok: true, reply: data.reply || 'เชื่อมต่อ Rust Server สำเร็จ' });
+          return;
+        }
+        const reply = await callLLM({
+          systemPrompt: 'ตอบสั้นๆ ว่า "เชื่อมต่อสำเร็จ"',
+          userPrompt: 'ทดสอบการเชื่อมต่อ',
+          temperature: 0,
+          overrideSettings: msg.settings
+        });
+        sendResponse({ ok: true, reply });
+        return;
+      }
+
+      if (msg.type === 'TRANSLATE_SUBTITLE_BATCH') {
+        const translations = await translateSubtitleBatch(msg);
+        sendResponse({ ok: true, translations });
+        return;
+      }
+
+      if (msg.type === 'VIDEO_AI') {
+        const answer = await handleVideoAI(msg);
+        sendResponse({ ok: true, answer });
+        return;
+      }
+
+      sendResponse({ ok: false, error: 'Unknown message type' });
+    } catch (err) {
+      sendResponse({ ok: false, error: err?.message || String(err) });
+    }
+  })();
+
+  return true; // keep async message channel open
+});

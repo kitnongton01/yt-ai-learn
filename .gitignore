@@ -1,0 +1,12 @@
+# Rust
+/yt-ai-learn-server/target/
+
+# Secrets & local data
+.env
+*.env.local
+/yt-ai-learn-server/notes/
+/yt-ai-learn-server/cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

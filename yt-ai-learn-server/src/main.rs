@@ -1,0 +1,386 @@
+mod config;
+mod llm;
+mod storage;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tower_http::cors::{Any, CorsLayer};
+
+use crate::config::AppConfig;
+
+#[derive(Clone)]
+struct AppState {
+    config: AppConfig,
+    client: Client,
+}
+
+#[derive(Deserialize)]
+struct SubtitleLine {
+    index: usize,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct TranslateBatchRequest {
+    #[serde(rename = "videoId")]
+    video_id: String,
+    #[serde(rename = "targetLang", default = "default_lang")]
+    target_lang: String,
+    lines: Vec<SubtitleLine>,
+}
+
+#[derive(Deserialize)]
+struct VideoAiRequest {
+    #[serde(rename = "videoId", default)]
+    video_id: String,
+    mode: String,
+    title: String,
+    #[serde(rename = "transcriptText")]
+    transcript_text: String,
+    #[serde(default)]
+    question: String,
+    #[serde(rename = "currentTimeLabel", default)]
+    current_time_label: String,
+    #[serde(rename = "localContext", default)]
+    local_context: String,
+    #[serde(rename = "targetLang", default = "default_lang")]
+    target_lang: String,
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Serialize)]
+struct ApiResponse<T: Serialize> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(flatten)]
+    data: Option<T>,
+}
+
+fn default_lang() -> String {
+    "ไทย".to_string()
+}
+
+async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "provider": state.config.provider,
+        "model": state.config.active_model(),
+        "notes_dir": state.config.notes_dir
+    }))
+}
+
+async fn test_connection(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
+    match llm::call_llm(
+        &state.client,
+        &state.config,
+        "ตอบสั้นๆ ว่า \"เชื่อมต่อ Rust Server สำเร็จ\"",
+        "ทดสอบการเชื่อมต่อ",
+        0.0,
+    )
+    .await
+    {
+        Ok(reply) => (StatusCode::OK, Json(json!({ "ok": true, "reply": reply }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+/// Extracts the first balanced JSON array from LLM output, ignoring markdown fences and trailing prose.
+fn extract_json_array(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && serde_json::from_str::<Value>(trimmed).is_ok() {
+        return Some(trimmed);
+    }
+
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                let candidate = &raw[start..=j];
+                                if serde_json::from_str::<Value>(candidate).is_ok() {
+                                    return Some(candidate);
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+async fn translate_batch(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TranslateBatchRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mut cached =
+        storage::load_subtitle_cache(&state.config.cache_dir, &req.video_id, &req.target_lang);
+
+    let mut result: HashMap<usize, String> = HashMap::new();
+    let mut missing: Vec<Value> = Vec::new();
+
+    for line in &req.lines {
+        if let Some(tr) = cached.get(&line.index) {
+            result.insert(line.index, tr.clone());
+        } else {
+            missing.push(json!({ "i": line.index, "t": line.text }));
+        }
+    }
+
+    if missing.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "translations": result, "cached": true })),
+        );
+    }
+
+    let system_prompt = format!(
+        "คุณคือนักแปลซับไตเติลวิดีโอมืออาชีพ แปลข้อความต่อไปนี้เป็นภาษา{}ให้เป็นธรรมชาติ กระชับ อ่านง่าย เหมาะกับการเป็นซับไตเติล\nตอบกลับเป็น JSON Array เท่านั้น ห้ามมีข้อความอื่นนอก JSON รูปแบบ: [{{\"i\": หมายเลขเดิม, \"tr\": \"คำแปล\"}}]",
+        req.target_lang
+    );
+    let user_prompt = serde_json::to_string(&missing).unwrap_or_else(|_| "[]".to_string());
+
+    let raw = match llm::call_llm(&state.client, &state.config, &system_prompt, &user_prompt, 0.2)
+        .await
+    {
+        Ok(text) => text,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
+
+    let json_slice = match extract_json_array(&raw) {
+        Some(slice) => slice,
+        None => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": "AI ตอบกลับรูปแบบซับไตเติลไม่ถูกต้อง" })),
+            );
+        }
+    };
+
+    #[derive(Deserialize)]
+    struct Row {
+        i: usize,
+        tr: String,
+    }
+
+    match serde_json::from_str::<Vec<Row>>(json_slice) {
+        Ok(rows) => {
+            for row in rows {
+                cached.insert(row.i, row.tr.clone());
+                result.insert(row.i, row.tr);
+            }
+            storage::save_subtitle_cache(
+                &state.config.cache_dir,
+                &req.video_id,
+                &req.target_lang,
+                &cached,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "translations": result, "cached": false })),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("แปลง JSON คำแปลไม่สำเร็จ: {e}") })),
+        ),
+    }
+}
+
+async fn video_ai(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<VideoAiRequest>,
+) -> (StatusCode, Json<Value>) {
+    let is_cacheable = matches!(req.mode.as_str(), "summary" | "explain") && !req.video_id.is_empty();
+
+    if is_cacheable && !req.refresh {
+        if let Some(existing) = storage::load_note(&state.config.notes_dir, &req.video_id, &req.mode)
+        {
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "answer": existing, "fromCache": true })),
+            );
+        }
+    }
+
+    let trimmed: String = req.transcript_text.chars().take(48_000).collect();
+
+    let (system_prompt, user_prompt, temp) = match req.mode.as_str() {
+        "summary" => (
+            format!(
+                "คุณคือผู้ช่วยการเรียนรู้บน YouTube ตอบเป็นภาษา{}เสมอ ใช้ Markdown ที่อ่านง่าย กระชับ ชัดเจน\nเวลาอ้างอิงช่วงเวลาในคลิป ให้ใส่รูปแบบ [MM:SS] หรือ [HH:MM:SS] เสมอเพื่อให้ผู้ใช้คลิกข้ามไปช่วงนั้นได้",
+                req.target_lang
+            ),
+            format!(
+                "ช่วยสรุปคลิป YouTube นี้ให้เข้าใจง่าย:\nชื่อคลิป: {}\n\nโครงสร้างที่ต้องการ:\n1. **ภาพรวม (TL;DR)** — 2-3 ประโยค\n2. **ประเด็นสำคัญ (Key Takeaways)** — แบ่งเป็นข้อย่อย พร้อมใส่ไทม์สแตมป์ [MM:SS]\n3. **สิ่งที่นำไปใช้ต่อได้** — 2-3 ข้อสั้นๆ\n\nTranscript พร้อมเวลา:\n{}",
+                req.title, trimmed
+            ),
+            0.3,
+        ),
+        "explain" => (
+            format!(
+                "คุณคือติวเตอร์ที่เก่งเรื่องอธิบายเรื่องยากให้เข้าใจง่าย ตอบเป็นภาษา{}\nอธิบายคำศัพท์เทคนิค แนวคิดหลัก และเปรียบเทียบกับตัวอย่างในชีวิตจริง ใส่ไทม์สแตมป์ [MM:SS] ประกอบเมื่ออ้างอิงช่วงในคลิป",
+                req.target_lang
+            ),
+            format!(
+                "ช่วยอธิบายเนื้อหาและแนวคิดสำคัญในคลิปนี้ให้เข้าใจง่ายเหมือนติวเตอร์สอนตัวต่อตัว:\nชื่อคลิป: {}\n\nโครงสร้างที่ต้องการ:\n1. **แก่นหลักที่คลิปนี้กำลังสอนคืออะไร**\n2. **อธิบายศัพท์เทคนิค / แนวคิดยากๆ** (อธิบายภาษาคนทั่วไป + ยกตัวอย่างประกอบ)\n3. **จุดที่คนมักเข้าใจผิด หรือควรสังเกตเป็นพิเศษ**\n\nTranscript พร้อมเวลา:\n{}",
+                req.title, trimmed
+            ),
+            0.4,
+        ),
+        "explain_now" => {
+            let ctx = if req.local_context.trim().is_empty() {
+                trimmed.chars().take(4000).collect()
+            } else {
+                req.local_context.clone()
+            };
+            (
+                format!("คุณคือติวเตอร์ส่วนตัว ตอบเป็นภาษา{}ให้กระชับ ชัดเจน และเข้าใจง่าย", req.target_lang),
+                format!(
+                    "ผู้ใช้กำลังดูคลิป \"{}\" อยู่ที่เวลา [{}] และอยากให้ช่วยอธิบายช่วงนี้ให้เข้าใจง่ายขึ้น\n\nบทพูดรอบๆ ช่วงเวลาที่กำลังดู:\n{}\n\nช่วยอธิบายว่าผู้พูดกำลังสื่อถึงอะไรในจังหวะนี้ แปลศัพท์ยาก/บริบท และยกตัวอย่างสั้นๆ ให้เห็นภาพ",
+                    req.title, req.current_time_label, ctx
+                ),
+                0.4,
+            )
+        }
+        _ => (
+            format!(
+                "คุณคือติวเตอร์ผู้ช่วยตอบคำถามจากคลิป YouTube ตอบเป็นภาษา{}โดยอ้างอิงจาก Transcript ของคลิปเป็นหลัก และใส่ไทม์สแตมป์ [MM:SS] เมื่ออ้างถึงช่วงในคลิป",
+                req.target_lang
+            ),
+            format!(
+                "ชื่อคลิป: {}\nเวลาที่ผู้ใช้กำลังดู: [{}]\n\nคำถามของผู้ใช้:\n{}\n\nTranscript ของคลิป:\n{}",
+                req.title, req.current_time_label, req.question, trimmed
+            ),
+            0.3,
+        ),
+    };
+
+    match llm::call_llm(&state.client, &state.config, &system_prompt, &user_prompt, temp).await {
+        Ok(answer) => {
+            let mut saved_file = None;
+            if is_cacheable {
+                if let Ok(path) = storage::save_note(
+                    &state.config.notes_dir,
+                    &req.video_id,
+                    &req.title,
+                    &req.mode,
+                    &answer,
+                ) {
+                    saved_file = Some(path.display().to_string());
+                }
+            }
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "answer": answer,
+                    "savedNote": saved_file,
+                    "fromCache": false
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn get_notes(State(state): State<Arc<AppState>>) -> Json<ApiResponse<Value>> {
+    let notes = storage::list_notes(&state.config.notes_dir);
+    Json(ApiResponse {
+        ok: true,
+        error: None,
+        data: Some(json!({ "notes": notes })),
+    })
+}
+
+#[tokio::main]
+async fn main() {
+    let config = AppConfig::from_env();
+    if let Err(e) = storage::ensure_dirs(&config.notes_dir, &config.cache_dir) {
+        eprintln!("Error initializing directories: {e}");
+        std::process::exit(1);
+    }
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], config.port));
+    println!(
+        "🚀 YT AI Learn Rust Server running at http://{addr} (provider: {}, model: {})",
+        config.provider,
+        config.active_model()
+    );
+    println!("📝 Notes directory: {}", config.notes_dir.display());
+    println!("💾 Cache directory: {}", config.cache_dir.display());
+
+    let state = Arc::new(AppState {
+        config,
+        client: Client::new(),
+    });
+
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods(Any)
+        .allow_headers(Any);
+
+    let app = Router::new()
+        .route("/health", get(health))
+        .route("/api/test", post(test_connection))
+        .route("/api/translate-batch", post(translate_batch))
+        .route("/api/video-ai", post(video_ai))
+        .route("/api/notes", get(get_notes))
+        .layer(cors)
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("Failed to bind port");
+    axum::serve(listener, app).await.expect("Server error");
+}

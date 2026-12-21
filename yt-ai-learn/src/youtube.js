@@ -9,6 +9,9 @@
     segments: [],
     translations: {}, // index -> translated text
     inFlightBatches: new Set(),
+    batchCooldowns: new Map(), // batchKey -> timestamp ms when retry is allowed
+    lastError: null,
+    seekTimer: null,
     dualSubEnabled: false,
     activeTab: 'summary', // 'summary' | 'explain' | 'ask'
     loadingVideoId: null,
@@ -237,7 +240,7 @@
     return overlay;
   }
 
-  async function translateBatchAround(startIndex) {
+  async function translateBatchAround(startIndex, forceSingleRetry = false) {
     const requestedVideoId = state.videoId;
     const requestedLang = state.targetLang;
     const BATCH_SIZE = 15;
@@ -245,6 +248,10 @@
     const batchKey = `${requestedVideoId}:${requestedLang}:${batchStart}`;
 
     if (state.inFlightBatches.has(batchKey)) return;
+
+    const now = Date.now();
+    const cooldownUntil = state.batchCooldowns.get(batchKey) || 0;
+    if (!forceSingleRetry && now < cooldownUntil) return;
 
     const slice = state.segments.slice(batchStart, batchStart + BATCH_SIZE);
     const missing = slice.filter((s) => !state.translations[s.index]);
@@ -262,13 +269,30 @@
 
       if (resp?.ok && resp.translations) {
         Object.assign(state.translations, resp.translations);
+        state.lastError = null;
+        // If AI skipped some line(s) in this batch, wait 4s before retrying them
+        const stillMissing = missing.some((s) => !state.translations[s.index]);
+        if (stillMissing) {
+          state.batchCooldowns.set(batchKey, Date.now() + 4000);
+        } else {
+          state.batchCooldowns.delete(batchKey);
+        }
         renderCurrentSubtitle();
       } else if (resp?.error) {
-        updateStatusBadge(resp.error, true);
+        const isRateLimit = /429|quota|exhausted|rate/i.test(resp.error);
+        state.lastError = isRateLimit
+          ? 'ชนลิมิตต่อนาที (429) — รอสักครู่แล้วจะแปลต่อให้อัตโนมัติ'
+          : resp.error;
+        state.batchCooldowns.set(batchKey, Date.now() + (isRateLimit ? 12000 : 5000));
+        updateStatusBadge(state.lastError, true);
+        renderCurrentSubtitle();
       }
     } catch (err) {
       if (state.videoId === requestedVideoId) {
-        updateStatusBadge(err?.message || 'แปลซับไม่สำเร็จ', true);
+        state.lastError = err?.message || 'แปลซับไม่สำเร็จ';
+        state.batchCooldowns.set(batchKey, Date.now() + 5000);
+        updateStatusBadge(state.lastError, true);
+        renderCurrentSubtitle();
       }
     } finally {
       state.inFlightBatches.delete(batchKey);
@@ -324,7 +348,14 @@
       transEl.textContent = translated;
       transEl.classList.remove('ytal-sub-loading');
     } else {
-      transEl.textContent = 'กำลังแปล...';
+      const batchStart = Math.floor(seg.index / 15) * 15;
+      const batchKey = `${state.videoId}:${state.targetLang}:${batchStart}`;
+      const inCooldown = Date.now() < (state.batchCooldowns.get(batchKey) || 0);
+      if (inCooldown && state.lastError) {
+        transEl.textContent = `⚠️ ${state.lastError}`;
+      } else {
+        transEl.textContent = 'กำลังแปล...';
+      }
       transEl.classList.add('ytal-sub-loading');
       translateBatchAround(seg.index);
     }
@@ -335,12 +366,21 @@
     }
   }
 
+  function handleSeeked() {
+    if (state.seekTimer) clearTimeout(state.seekTimer);
+    // Debounce rapid scrubbing so we don't burn RPM quota mid-drag
+    state.seekTimer = setTimeout(() => {
+      state.seekTimer = null;
+      renderCurrentSubtitle();
+    }, 300);
+  }
+
   function attachVideoListener() {
     const video = getVideoElement();
     if (!video || video.__ytalBound) return;
     video.__ytalBound = true;
     video.addEventListener('timeupdate', renderCurrentSubtitle);
-    video.addEventListener('seeked', renderCurrentSubtitle);
+    video.addEventListener('seeked', handleSeeked);
   }
 
   // =========================================================================
@@ -606,6 +646,8 @@
     state.segments = [];
     state.translations = {};
     state.inFlightBatches.clear();
+    state.batchCooldowns.clear();
+    state.lastError = null;
     state.loadingVideoId = null;
     state.transcriptError = null;
 

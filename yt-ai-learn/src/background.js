@@ -37,7 +37,7 @@ async function synthesizeTts({ text, voice = 'th-TH-NiwatNeural', rate = '+5%', 
       const res = await fetch(`${colabUrl}/tts`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, step: 24, speed: 1.05 })
+        body: JSON.stringify({ text, step: 20, speed: 1.08 })
       });
       if (res.ok) {
         const buf = await res.arrayBuffer();

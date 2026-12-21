@@ -18,7 +18,9 @@
     currentAudio: null,
     ttsRequestSeq: 0,
     ttsAudioCache: new Map(), // key -> dataUrl
-    ttsPrefetchInFlight: new Set(),
+    ttsInFlightPromises: new Map(), // key -> Promise<dataUrl|null>
+    ttsPrefetchRunning: false,
+    ttsPlayQueue: [], // [{ segIndex, audioUrl }]
     lastSpokenIndex: -1,
     savedVolume: null,
     activeTab: 'summary', // 'summary' | 'explain' | 'ask'
@@ -476,6 +478,7 @@
 
   function stopVoice(keepDucking = false) {
     state.ttsRequestSeq++;
+    state.ttsPlayQueue = [];
     if (state.currentAudio) {
       try {
         state.currentAudio.pause();
@@ -493,43 +496,107 @@
     }
   }
 
-  async function fetchTtsAudioUrl(text, voice) {
+  function fetchTtsAudioUrl(text, voice) {
     const cacheKey = `${voice}|${text}`;
     if (state.ttsAudioCache.has(cacheKey)) {
-      return state.ttsAudioCache.get(cacheKey);
+      return Promise.resolve(state.ttsAudioCache.get(cacheKey));
     }
-    const resp = await sendRuntimeMessage({
+    if (state.ttsInFlightPromises.has(cacheKey)) {
+      return state.ttsInFlightPromises.get(cacheKey);
+    }
+
+    const promise = sendRuntimeMessage({
       type: 'SYNTHESIZE_TTS',
       text,
       voice,
       rate: '+8%',
       volume: '+20%'
-    });
-    if (resp?.ok && resp.audioUrl) {
-      if (state.ttsAudioCache.size >= 80) {
-        const oldest = state.ttsAudioCache.keys().next().value;
-        state.ttsAudioCache.delete(oldest);
-      }
-      state.ttsAudioCache.set(cacheKey, resp.audioUrl);
-      return resp.audioUrl;
-    }
-    return null;
+    })
+      .then((resp) => {
+        if (resp?.ok && resp.audioUrl) {
+          if (state.ttsAudioCache.size >= 100) {
+            const oldest = state.ttsAudioCache.keys().next().value;
+            state.ttsAudioCache.delete(oldest);
+          }
+          state.ttsAudioCache.set(cacheKey, resp.audioUrl);
+          return resp.audioUrl;
+        }
+        return null;
+      })
+      .finally(() => {
+        state.ttsInFlightPromises.delete(cacheKey);
+      });
+
+    state.ttsInFlightPromises.set(cacheKey, promise);
+    return promise;
   }
 
-  function prefetchTtsAround(segIndex) {
-    if (!state.voiceEnabled) return;
+  async function prefetchTtsAround(segIndex) {
+    if (!state.voiceEnabled || state.ttsPrefetchRunning) return;
+    state.ttsPrefetchRunning = true;
+    const requestedVideoId = state.videoId;
     const voice = getActiveTtsVoice();
-    for (let offset = 1; offset <= 3; offset++) {
-      const nextIdx = segIndex + offset;
-      const tr = state.translations[nextIdx];
-      if (!tr) continue;
-      const cacheKey = `${voice}|${tr}`;
-      if (state.ttsAudioCache.has(cacheKey) || state.ttsPrefetchInFlight.has(cacheKey)) continue;
-      state.ttsPrefetchInFlight.add(cacheKey);
-      fetchTtsAudioUrl(tr, voice)
-        .catch(() => {})
-        .finally(() => state.ttsPrefetchInFlight.delete(cacheKey));
+    try {
+      // Sequential prefetch (1 at a time) so single-GPU Colab F5-TTS never congests
+      for (let offset = 1; offset <= 4; offset++) {
+        if (!state.voiceEnabled || state.videoId !== requestedVideoId) break;
+        const nextIdx = segIndex + offset;
+        const tr = state.translations[nextIdx];
+        if (!tr) continue;
+        const cacheKey = `${voice}|${tr}`;
+        if (state.ttsAudioCache.has(cacheKey)) continue;
+        try {
+          await fetchTtsAudioUrl(tr, voice);
+        } catch (_) {
+          break;
+        }
+      }
+    } finally {
+      state.ttsPrefetchRunning = false;
     }
+  }
+
+  function playNextFromQueue() {
+    const video = getVideoElement();
+    if (!state.voiceEnabled || !video || video.paused) {
+      state.ttsPlayQueue = [];
+      return;
+    }
+    if (state.currentAudio || state.ttsPlayQueue.length === 0) return;
+
+    const next = state.ttsPlayQueue.shift();
+    if (!next?.audioUrl) return;
+
+    const audio = new Audio(next.audioUrl);
+    // Slightly speed up if another line is already waiting so dubbing never falls behind
+    audio.playbackRate = state.ttsPlayQueue.length > 0 ? 1.15 : 1.04;
+    state.currentAudio = audio;
+    applyVoiceDucking();
+
+    audio.onended = () => {
+      if (state.currentAudio === audio) state.currentAudio = null;
+      if (state.ttsPlayQueue.length > 0) {
+        playNextFromQueue();
+      } else {
+        applyVoiceDucking();
+      }
+    };
+    audio.onerror = () => {
+      if (state.currentAudio === audio) state.currentAudio = null;
+      playNextFromQueue();
+    };
+    audio.play().catch(() => {
+      if (state.currentAudio === audio) state.currentAudio = null;
+    });
+  }
+
+  function enqueueAndPlayAudio(segIndex, audioUrl) {
+    // Keep queue max 2 items (drop oldest stale item if falling behind)
+    if (state.ttsPlayQueue.length >= 2) {
+      state.ttsPlayQueue.shift();
+    }
+    state.ttsPlayQueue.push({ segIndex, audioUrl });
+    playNextFromQueue();
   }
 
   function speakWithBrowserFallback(text, video) {
@@ -560,42 +627,30 @@
 
     state.lastSpokenIndex = segIndex;
     applyVoiceDucking();
-    // Always kick off prefetch for upcoming 3 lines immediately
-    prefetchTtsAround(segIndex);
 
-    const mySeq = ++state.ttsRequestSeq;
+    const requestedVideoId = state.videoId;
     const voice = getActiveTtsVoice();
 
-    // 1. Prefer Microsoft Edge TTS (via Rust Server) — natural, crisp Thai voice!
+    // 1. Prioritize current line FIRST (reusing in-flight prefetch promise if already running!)
     try {
       const audioUrl = await fetchTtsAudioUrl(text, voice);
-      if (mySeq !== state.ttsRequestSeq || !state.voiceEnabled || video.paused) return;
+      if (!state.voiceEnabled || state.videoId !== requestedVideoId || video.paused) return;
 
       if (audioUrl) {
-        // Stop previous audio only when new audio is actually ready (no dead silence gap!)
-        if (state.currentAudio) {
-          try {
-            state.currentAudio.pause();
-            state.currentAudio.src = '';
-          } catch (_) {}
+        // Ignore if user has already moved way past this segment (> 3 lines behind)
+        const curSeg = findSegmentAtTime(video.currentTime);
+        if (!curSeg || curSeg.index - segIndex <= 2) {
+          enqueueAndPlayAudio(segIndex, audioUrl);
         }
-        const audio = new Audio(audioUrl);
-        state.currentAudio = audio;
-        audio.onended = () => {
-          if (state.currentAudio === audio) state.currentAudio = null;
-          applyVoiceDucking();
-        };
-        audio.onerror = () => {
-          if (state.currentAudio === audio) state.currentAudio = null;
-        };
-        await audio.play().catch(() => {});
+        // After current line is ready, sequentially prefetch upcoming lines
+        prefetchTtsAround(segIndex);
         return;
       }
     } catch (_) {
-      // Rust server offline -> fall back smoothly to browser speechSynthesis
+      // Colab & Rust server offline -> fall back smoothly to browser speechSynthesis
     }
 
-    if (mySeq !== state.ttsRequestSeq || !state.voiceEnabled || video.paused) return;
+    if (!state.voiceEnabled || state.videoId !== requestedVideoId || video.paused) return;
     speakWithBrowserFallback(text, video);
   }
 

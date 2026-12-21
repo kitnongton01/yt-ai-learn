@@ -9,6 +9,7 @@ const apiKeyEl = document.getElementById('apiKey');
 const apiKeyHintEl = document.getElementById('apiKeyHint');
 const modelFieldEl = document.getElementById('modelField');
 const modelEl = document.getElementById('model');
+const colabTtsUrlEl = document.getElementById('colabTtsUrl');
 const targetLangEl = document.getElementById('targetLang');
 const testBtn = document.getElementById('testBtn');
 const saveBtn = document.getElementById('saveBtn');
@@ -40,6 +41,7 @@ function readForm() {
   return {
     provider: providerEl.value,
     rustServerUrl: rustServerUrlEl.value.trim() || 'http://127.0.0.1:8787',
+    colabTtsUrl: colabTtsUrlEl.value.trim().replace(/\/+$/, ''),
     baseUrl: baseUrlEl.value.trim() || 'http://localhost:11434/v1',
     apiKey: apiKeyEl.value.trim(),
     model: modelEl.value.trim() || (providerEl.value === 'gemini' ? 'gemini-3.5-flash-lite' : 'qwen2.5:7b'),
@@ -52,6 +54,7 @@ async function init() {
   if (resp?.ok && resp.settings) {
     providerEl.value = resp.settings.provider || 'rust_server';
     rustServerUrlEl.value = resp.settings.rustServerUrl || 'http://127.0.0.1:8787';
+    colabTtsUrlEl.value = resp.settings.colabTtsUrl || '';
     baseUrlEl.value = resp.settings.baseUrl || 'http://localhost:11434/v1';
     apiKeyEl.value = resp.settings.apiKey || '';
     const savedModel = resp.settings.model || 'gemini-3.5-flash-lite';

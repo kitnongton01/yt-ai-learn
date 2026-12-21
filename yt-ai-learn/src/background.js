@@ -1,6 +1,7 @@
 const DEFAULT_SETTINGS = {
   provider: 'rust_server', // 'rust_server' | 'gemini' | 'openai_compat'
   rustServerUrl: 'http://127.0.0.1:8787',
+  colabTtsUrl: '', // optional https://xxx.trycloudflare.com for F5-TTS Thai on Google Colab
   apiKey: '',
   model: 'gemini-3.5-flash-lite',
   baseUrl: 'http://localhost:11434/v1',
@@ -24,6 +25,36 @@ function arrayBufferToBase64(buffer) {
 
 async function synthesizeTts({ text, voice = 'th-TH-NiwatNeural', rate = '+5%', volume = '+15%' }) {
   const settings = await getSettings();
+  const colabUrl = (settings.colabTtsUrl || '').trim().replace(/\/+$/, '');
+
+  // 1. If Google Colab F5-TTS URL is configured, try it first!
+  if (colabUrl) {
+    const colabCacheKey = `colab|${colabUrl}|${text}`;
+    if (ttsCache.has(colabCacheKey)) {
+      return ttsCache.get(colabCacheKey);
+    }
+    try {
+      const res = await fetch(`${colabUrl}/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, step: 24, speed: 1.05 })
+      });
+      if (res.ok) {
+        const buf = await res.arrayBuffer();
+        const ctype = res.headers.get('Content-Type') || 'audio/wav';
+        const dataUrl = `data:${ctype};base64,${arrayBufferToBase64(buf)}`;
+        if (ttsCache.size >= 60) {
+          ttsCache.delete(ttsCache.keys().next().value);
+        }
+        ttsCache.set(colabCacheKey, dataUrl);
+        return dataUrl;
+      }
+    } catch (_) {
+      // Colab tunnel offline -> fall back smoothly to local Rust Edge TTS
+    }
+  }
+
+  // 2. Fallback: local Rust Server (Microsoft Edge TTS)
   const baseUrl = (settings.rustServerUrl || 'http://127.0.0.1:8787').trim().replace(/\/+$/, '');
   const cacheKey = `${voice}|${rate}|${volume}|${text}`;
   if (ttsCache.has(cacheKey)) {

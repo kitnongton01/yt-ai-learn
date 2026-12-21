@@ -165,9 +165,16 @@
     return buildTimestampedTranscript(near);
   }
 
+  function sendRuntimeMessage(msg) {
+    if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
+      return Promise.reject(new Error('ส่วนขยายถูกอัปเดต/รีโหลดแล้ว กรุณากดรีเฟรชหน้าเว็บ (F5) 1 ครั้งครับ'));
+    }
+    return chrome.runtime.sendMessage(msg);
+  }
+
   async function syncTargetLang() {
     try {
-      const resp = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
+      const resp = await sendRuntimeMessage({ type: 'GET_SETTINGS' });
       const newLang = resp?.settings?.targetLang || 'ไทย';
       if (newLang !== state.targetLang) {
         state.targetLang = newLang;
@@ -245,7 +252,7 @@
 
     state.inFlightBatches.add(batchKey);
     try {
-      const resp = await chrome.runtime.sendMessage({
+      const resp = await sendRuntimeMessage({
         type: 'TRANSLATE_SUBTITLE_BATCH',
         videoId: requestedVideoId,
         lines: missing.map((s) => ({ index: s.index, text: s.text }))
@@ -441,7 +448,7 @@
     outputEl.innerHTML = `<div class="ytal-loading">✨ AI กำลังวิเคราะห์เนื้อหาคลิป...</div>`;
 
     try {
-      const resp = await chrome.runtime.sendMessage({
+      const resp = await sendRuntimeMessage({
         type: 'VIDEO_AI',
         videoId: requestedVideoId,
         mode,

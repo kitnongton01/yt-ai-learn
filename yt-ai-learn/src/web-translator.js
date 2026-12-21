@@ -171,6 +171,13 @@
     }, 250);
   }
 
+  function sendRuntimeMessage(msg) {
+    if (typeof chrome === 'undefined' || !chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') {
+      return Promise.reject(new Error('ส่วนขยายถูกอัปเดต/รีโหลดแล้ว กรุณากดรีเฟรชหน้าเว็บ (F5) 1 ครั้งครับ'));
+    }
+    return chrome.runtime.sendMessage(msg);
+  }
+
   async function flushQueue() {
     if (!state.enabled || state.inFlight || state.queue.length === 0) return;
 
@@ -179,7 +186,7 @@
     showToast(`🌐 กำลังแปล ${batch.length} ย่อหน้า... (แปลแล้ว ${state.translatedCount})`);
 
     try {
-      const resp = await chrome.runtime.sendMessage({
+      const resp = await sendRuntimeMessage({
         type: 'TRANSLATE_WEB_BATCH',
         siteKey: state.siteKey,
         context: state.context,
@@ -258,7 +265,7 @@
     if (state.enabled) return;
 
     try {
-      const resp = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
+      const resp = await sendRuntimeMessage({ type: 'GET_SETTINGS' });
       state.targetLang = resp?.settings?.targetLang || 'ไทย';
     } catch (_) {
       state.targetLang = 'ไทย';

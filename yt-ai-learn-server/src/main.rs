@@ -9,7 +9,8 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::State,
-    http::StatusCode,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use reqwest::Client;
@@ -449,6 +450,135 @@ async fn translate_web(
     }
 }
 
+#[derive(Deserialize)]
+struct TtsRequest {
+    text: String,
+    #[serde(default = "default_voice")]
+    voice: String,
+    #[serde(default = "default_rate")]
+    rate: String,
+    #[serde(default = "default_volume")]
+    volume: String,
+}
+
+fn default_voice() -> String {
+    "th-TH-NiwatNeural".to_string()
+}
+
+fn default_rate() -> String {
+    "+5%".to_string()
+}
+
+fn default_volume() -> String {
+    "+15%".to_string()
+}
+
+fn is_safe_voice(v: &str) -> bool {
+    !v.is_empty() && v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+fn is_safe_percent(v: &str) -> bool {
+    let Some(num_str) = v.strip_suffix('%') else {
+        return false;
+    };
+    let signed = num_str.strip_prefix('+').or_else(|| num_str.strip_prefix('-')).unwrap_or(num_str);
+    !signed.is_empty() && signed.len() <= 3 && signed.chars().all(|c| c.is_ascii_digit())
+}
+
+async fn synthesize_tts(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TtsRequest>,
+) -> Response {
+    let clean_text = req.text.trim();
+    if clean_text.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "ข้อความว่างเปล่า" })),
+        )
+            .into_response();
+    }
+
+    let voice = if is_safe_voice(&req.voice) {
+        req.voice.as_str()
+    } else {
+        "th-TH-NiwatNeural"
+    };
+    let rate = if is_safe_percent(&req.rate) {
+        req.rate.as_str()
+    } else {
+        "+5%"
+    };
+    let volume = if is_safe_percent(&req.volume) {
+        req.volume.as_str()
+    } else {
+        "+15%"
+    };
+
+    let mp3_path = storage::tts_cache_path(&state.config.cache_dir, voice, rate, volume, clean_text);
+
+    // Return cached MP3 immediately if available
+    if let Ok(bytes) = std::fs::read(&mp3_path) {
+        if !bytes.is_empty() {
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "audio/mpeg"), (header::CACHE_CONTROL, "public, max-age=86400")],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+
+    // Use `edge-tts` from PATH (or fallback to ~/.local/bin/edge-tts)
+    let bin = if std::path::Path::new("/home/liella/.local/bin/edge-tts").exists() {
+        "/home/liella/.local/bin/edge-tts"
+    } else {
+        "edge-tts"
+    };
+
+    let output = tokio::process::Command::new(bin)
+        .arg("--voice")
+        .arg(voice)
+        .arg("--rate")
+        .arg(rate)
+        .arg("--volume")
+        .arg(volume)
+        .arg("--text")
+        .arg(clean_text)
+        .arg("--write-media")
+        .arg(&mp3_path)
+        .output()
+        .await;
+
+    match output {
+        Ok(out) if out.status.success() => match std::fs::read(&mp3_path) {
+            Ok(bytes) if !bytes.is_empty() => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "audio/mpeg"), (header::CACHE_CONTROL, "public, max-age=86400")],
+                bytes,
+            )
+                .into_response(),
+            _ => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": "edge-tts ไม่ได้สร้างไฟล์เสียง" })),
+            )
+                .into_response(),
+        },
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": format!("edge-tts error: {stderr}") })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": format!("เรียก edge-tts ไม่ได้: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 async fn get_notes(State(state): State<Arc<AppState>>) -> Json<ApiResponse<Value>> {
     let notes = storage::list_notes(&state.config.notes_dir);
     Json(ApiResponse {
@@ -490,6 +620,7 @@ async fn main() {
         .route("/api/test", post(test_connection))
         .route("/api/translate-batch", post(translate_batch))
         .route("/api/translate-web", post(translate_web))
+        .route("/api/tts", post(synthesize_tts))
         .route("/api/video-ai", post(video_ai))
         .route("/api/notes", get(get_notes))
         .layer(cors)

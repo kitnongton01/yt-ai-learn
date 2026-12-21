@@ -119,6 +119,13 @@ pub fn save_web_cache(
     }
 }
 
+pub fn tts_cache_path(cache_dir: &Path, voice: &str, rate: &str, volume: &str, text: &str) -> PathBuf {
+    let dir = cache_dir.join("tts");
+    let _ = fs::create_dir_all(&dir);
+    let key = text_hash_key(&format!("{voice}|{rate}|{volume}|{text}"));
+    dir.join(format!("tts_{key}.mp3"))
+}
+
 fn note_path(notes_dir: &Path, video_id: &str, mode: &str) -> PathBuf {
     let fname = format!("{}_{}.md", sanitize_id(video_id), sanitize_id(mode));
     notes_dir.join(fname)

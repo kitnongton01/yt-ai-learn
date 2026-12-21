@@ -7,9 +7,48 @@ const DEFAULT_SETTINGS = {
   targetLang: 'ไทย'
 };
 
-// In-memory cache for translated subtitle & web batches during the service worker session
+// In-memory cache for translated subtitle, web batches, & TTS audio data URLs
 const translationCache = new Map();
 const webTranslationCache = new Map();
+const ttsCache = new Map();
+
+function arrayBufferToBase64(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function synthesizeTts({ text, voice = 'th-TH-NiwatNeural', rate = '+5%', volume = '+15%' }) {
+  const settings = await getSettings();
+  const baseUrl = (settings.rustServerUrl || 'http://127.0.0.1:8787').trim().replace(/\/+$/, '');
+  const cacheKey = `${voice}|${rate}|${volume}|${text}`;
+  if (ttsCache.has(cacheKey)) {
+    return ttsCache.get(cacheKey);
+  }
+
+  const res = await fetch(`${baseUrl}/api/tts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, voice, rate, volume })
+  });
+
+  if (!res.ok) {
+    throw new Error(`TTS Server HTTP ${res.status}`);
+  }
+
+  const buf = await res.arrayBuffer();
+  const dataUrl = `data:audio/mpeg;base64,${arrayBufferToBase64(buf)}`;
+  if (ttsCache.size >= 60) {
+    const firstKey = ttsCache.keys().next().value;
+    ttsCache.delete(firstKey);
+  }
+  ttsCache.set(cacheKey, dataUrl);
+  return dataUrl;
+}
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
@@ -439,6 +478,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg.type === 'TRANSLATE_WEB_BATCH') {
         const translations = await translateWebBatch(msg);
         sendResponse({ ok: true, translations });
+        return;
+      }
+
+      if (msg.type === 'SYNTHESIZE_TTS') {
+        const audioUrl = await synthesizeTts(msg);
+        sendResponse({ ok: true, audioUrl });
         return;
       }
 

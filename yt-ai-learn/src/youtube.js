@@ -14,6 +14,9 @@
     seekTimer: null,
     dualSubEnabled: false,
     voiceEnabled: false,
+    ttsVoice: 'th-TH-NiwatNeural', // 'th-TH-NiwatNeural' (male) | 'th-TH-PremwadeeNeural' (female)
+    currentAudio: null,
+    ttsRequestSeq: 0,
     lastSpokenIndex: -1,
     savedVolume: null,
     activeTab: 'summary', // 'summary' | 'explain' | 'ask'
@@ -426,6 +429,14 @@
   }
 
   function stopVoice() {
+    state.ttsRequestSeq++;
+    if (state.currentAudio) {
+      try {
+        state.currentAudio.pause();
+        state.currentAudio.src = '';
+      } catch (_) {}
+      state.currentAudio = null;
+    }
     if ('speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -434,22 +445,15 @@
     restoreVideoVolume();
   }
 
-  function speakSubtitle(segIndex, text) {
-    if (!state.voiceEnabled || !text || !('speechSynthesis' in window)) return;
-    if (segIndex === state.lastSpokenIndex) return;
-
-    const video = getVideoElement();
-    if (!video || video.paused) return;
-
-    state.lastSpokenIndex = segIndex;
-
+  function speakWithBrowserFallback(text, video) {
+    if (!('speechSynthesis' in window)) return;
     try {
       window.speechSynthesis.cancel();
       const utter = new SpeechSynthesisUtterance(text);
       const voice = pickVoiceForLang(state.targetLang);
       utter.lang = voice?.lang || (state.targetLang === 'ไทย' ? 'th-TH' : targetLangToBcp47(state.targetLang));
       if (voice) utter.voice = voice;
-      utter.rate = 1.15;
+      utter.rate = 1.1;
       utter.pitch = 1.0;
 
       if (state.savedVolume === null) {
@@ -457,7 +461,7 @@
       }
       utter.onstart = () => {
         if (state.voiceEnabled && state.savedVolume !== null) {
-          video.volume = Math.min(state.savedVolume, 0.2);
+          video.volume = Math.min(state.savedVolume, 0.15);
         }
       };
       utter.onend = () => restoreVideoVolume();
@@ -467,6 +471,68 @@
     } catch (_) {
       restoreVideoVolume();
     }
+  }
+
+  async function speakSubtitle(segIndex, text) {
+    if (!state.voiceEnabled || !text) return;
+    if (segIndex === state.lastSpokenIndex) return;
+
+    const video = getVideoElement();
+    if (!video || video.paused) return;
+
+    state.lastSpokenIndex = segIndex;
+    stopVoice();
+    const mySeq = state.ttsRequestSeq;
+
+    // 1. Prefer Microsoft Edge TTS (via Rust Server) — natural, crisp Thai voice!
+    try {
+      const voice =
+        state.targetLang === 'ไทย'
+          ? state.ttsVoice
+          : state.targetLang === '日本語'
+            ? 'ja-JP-KeitaNeural'
+            : 'en-US-AndrewNeural';
+
+      const resp = await sendRuntimeMessage({
+        type: 'SYNTHESIZE_TTS',
+        text,
+        voice,
+        rate: '+5%',
+        volume: '+15%'
+      });
+
+      if (mySeq !== state.ttsRequestSeq || !state.voiceEnabled || video.paused) return;
+
+      if (resp?.ok && resp.audioUrl) {
+        const audio = new Audio(resp.audioUrl);
+        state.currentAudio = audio;
+        if (state.savedVolume === null) {
+          state.savedVolume = video.volume;
+        }
+        audio.onplay = () => {
+          if (state.voiceEnabled && state.savedVolume !== null) {
+            video.volume = Math.min(state.savedVolume, 0.15);
+          }
+        };
+        audio.onended = () => {
+          if (state.currentAudio === audio) state.currentAudio = null;
+          restoreVideoVolume();
+        };
+        audio.onerror = () => {
+          if (state.currentAudio === audio) state.currentAudio = null;
+          restoreVideoVolume();
+        };
+        await audio.play().catch(() => {
+          restoreVideoVolume();
+        });
+        return;
+      }
+    } catch (_) {
+      // Rust server offline -> fall back smoothly to browser speechSynthesis
+    }
+
+    if (mySeq !== state.ttsRequestSeq || !state.voiceEnabled || video.paused) return;
+    speakWithBrowserFallback(text, video);
   }
 
   // =========================================================================
@@ -619,7 +685,8 @@
           <span id="ytal-status" class="ytal-status">พร้อมเรียนรู้</span>
         </div>
         <div class="ytal-header-actions">
-          <button id="ytal-voice-toggle" class="ytal-chip" title="ให้ AI พูดอ่านคำแปลซับออกเสียงอัตโนมัติ (ฟรี ไม่ใช้ API Key เพิ่ม)">🔊 พากย์: ปิด</button>
+          <button id="ytal-voice-actor" class="ytal-chip" title="สลับเสียงนักพากย์ Microsoft Edge TTS (ชาย: นิวัฒน์ / หญิง: เปรมวดี)">ชาย</button>
+          <button id="ytal-voice-toggle" class="ytal-chip" title="พากย์เสียงคำแปลไทยด้วย Microsoft Edge TTS (อัตโนมัติ fallback เบราว์เซอร์)">🔊 พากย์: ปิด</button>
           <button id="ytal-sub-toggle" class="ytal-chip" title="เปิด/ปิดซับสองภาษาบนวิดีโอ">ซับคู่: ปิด</button>
           <button id="ytal-collapse-btn" class="ytal-icon-btn" title="พับ/กางแผง">▾</button>
         </div>
@@ -663,6 +730,19 @@
     collapseBtn.addEventListener('click', () => {
       const collapsed = bodyEl.classList.toggle('ytal-hidden');
       collapseBtn.textContent = collapsed ? '▸' : '▾';
+    });
+
+    // Event: Voice Actor Toggle (Male: Niwat / Female: Premwadee)
+    const actorBtn = panel.querySelector('#ytal-voice-actor');
+    actorBtn.addEventListener('click', () => {
+      if (state.ttsVoice === 'th-TH-NiwatNeural') {
+        state.ttsVoice = 'th-TH-PremwadeeNeural';
+        actorBtn.textContent = 'หญิง';
+      } else {
+        state.ttsVoice = 'th-TH-NiwatNeural';
+        actorBtn.textContent = 'ชาย';
+      }
+      state.lastSpokenIndex = -1;
     });
 
     // Event: Voice Dubbing Toggle

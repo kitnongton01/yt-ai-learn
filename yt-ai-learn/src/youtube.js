@@ -13,6 +13,9 @@
     lastError: null,
     seekTimer: null,
     dualSubEnabled: false,
+    voiceEnabled: false,
+    lastSpokenIndex: -1,
+    savedVolume: null,
     activeTab: 'summary', // 'summary' | 'explain' | 'ask'
     loadingVideoId: null,
     transcriptError: null,
@@ -347,6 +350,7 @@
     if (translated) {
       transEl.textContent = translated;
       transEl.classList.remove('ytal-sub-loading');
+      speakSubtitle(seg.index, translated);
     } else {
       const batchStart = Math.floor(seg.index / 15) * 15;
       const batchKey = `${state.videoId}:${state.targetLang}:${batchStart}`;
@@ -367,6 +371,8 @@
   }
 
   function handleSeeked() {
+    state.lastSpokenIndex = -1;
+    stopVoice();
     if (state.seekTimer) clearTimeout(state.seekTimer);
     // Debounce rapid scrubbing so we don't burn RPM quota mid-drag
     state.seekTimer = setTimeout(() => {
@@ -375,12 +381,92 @@
     }, 300);
   }
 
+  function handlePause() {
+    stopVoice();
+  }
+
   function attachVideoListener() {
     const video = getVideoElement();
     if (!video || video.__ytalBound) return;
     video.__ytalBound = true;
     video.addEventListener('timeupdate', renderCurrentSubtitle);
     video.addEventListener('seeked', handleSeeked);
+    video.addEventListener('pause', handlePause);
+  }
+
+  // =========================================================================
+  // Voice Dubbing (Web Speech API — free, zero extra API key)
+  // =========================================================================
+  function targetLangToBcp47(targetLang) {
+    if (targetLang === 'ไทย') return 'th';
+    if (targetLang === '日本語') return 'ja';
+    if (targetLang === '中文') return 'zh';
+    if (targetLang === '한국어') return 'ko';
+    return 'en';
+  }
+
+  function pickVoiceForLang(targetLang) {
+    if (!('speechSynthesis' in window)) return null;
+    const voices = window.speechSynthesis.getVoices() || [];
+    const prefix = targetLangToBcp47(targetLang);
+    return (
+      voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(prefix)) ||
+      null
+    );
+  }
+
+  function restoreVideoVolume() {
+    const video = getVideoElement();
+    if (video && state.savedVolume !== null) {
+      try {
+        video.volume = state.savedVolume;
+      } catch (_) {}
+      state.savedVolume = null;
+    }
+  }
+
+  function stopVoice() {
+    if ('speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch (_) {}
+    }
+    restoreVideoVolume();
+  }
+
+  function speakSubtitle(segIndex, text) {
+    if (!state.voiceEnabled || !text || !('speechSynthesis' in window)) return;
+    if (segIndex === state.lastSpokenIndex) return;
+
+    const video = getVideoElement();
+    if (!video || video.paused) return;
+
+    state.lastSpokenIndex = segIndex;
+
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      const voice = pickVoiceForLang(state.targetLang);
+      utter.lang = voice?.lang || (state.targetLang === 'ไทย' ? 'th-TH' : targetLangToBcp47(state.targetLang));
+      if (voice) utter.voice = voice;
+      utter.rate = 1.15;
+      utter.pitch = 1.0;
+
+      if (state.savedVolume === null) {
+        state.savedVolume = video.volume;
+      }
+      utter.onstart = () => {
+        if (state.voiceEnabled && state.savedVolume !== null) {
+          video.volume = Math.min(state.savedVolume, 0.2);
+        }
+      };
+      utter.onend = () => restoreVideoVolume();
+      utter.onerror = () => restoreVideoVolume();
+
+      window.speechSynthesis.speak(utter);
+    } catch (_) {
+      restoreVideoVolume();
+    }
   }
 
   // =========================================================================
@@ -533,6 +619,7 @@
           <span id="ytal-status" class="ytal-status">พร้อมเรียนรู้</span>
         </div>
         <div class="ytal-header-actions">
+          <button id="ytal-voice-toggle" class="ytal-chip" title="ให้ AI พูดอ่านคำแปลซับออกเสียงอัตโนมัติ (ฟรี ไม่ใช้ API Key เพิ่ม)">🔊 พากย์: ปิด</button>
           <button id="ytal-sub-toggle" class="ytal-chip" title="เปิด/ปิดซับสองภาษาบนวิดีโอ">ซับคู่: ปิด</button>
           <button id="ytal-collapse-btn" class="ytal-icon-btn" title="พับ/กางแผง">▾</button>
         </div>
@@ -578,12 +665,52 @@
       collapseBtn.textContent = collapsed ? '▸' : '▾';
     });
 
-    // Event: Dual Subtitle Toggle
+    // Event: Voice Dubbing Toggle
+    const voiceBtn = panel.querySelector('#ytal-voice-toggle');
     const subBtn = panel.querySelector('#ytal-sub-toggle');
+
+    voiceBtn.addEventListener('click', async () => {
+      state.voiceEnabled = !state.voiceEnabled;
+      voiceBtn.textContent = state.voiceEnabled ? '🔊 พากย์: เปิด' : '🔊 พากย์: ปิด';
+      voiceBtn.classList.toggle('active', state.voiceEnabled);
+
+      if (state.voiceEnabled) {
+        if (!('speechSynthesis' in window)) {
+          updateStatusBadge('เบราว์เซอร์นี้ไม่รองรับการอ่านออกเสียง', true);
+          state.voiceEnabled = false;
+          voiceBtn.textContent = '🔊 พากย์: ปิด';
+          voiceBtn.classList.remove('active');
+          return;
+        }
+        // Automatically enable dual subtitles when turning on voice dubbing
+        if (!state.dualSubEnabled) {
+          state.dualSubEnabled = true;
+          subBtn.textContent = 'ซับคู่: เปิด';
+          subBtn.classList.add('active');
+        }
+        state.lastSpokenIndex = -1;
+        await syncTargetLang();
+        ensureSubtitleOverlay();
+        attachVideoListener();
+        const ok = await ensureTranscriptLoaded();
+        if (ok) renderCurrentSubtitle();
+      } else {
+        stopVoice();
+      }
+    });
+
+    // Event: Dual Subtitle Toggle
     subBtn.addEventListener('click', async () => {
       state.dualSubEnabled = !state.dualSubEnabled;
       subBtn.textContent = state.dualSubEnabled ? 'ซับคู่: เปิด' : 'ซับคู่: ปิด';
       subBtn.classList.toggle('active', state.dualSubEnabled);
+
+      if (!state.dualSubEnabled && state.voiceEnabled) {
+        state.voiceEnabled = false;
+        voiceBtn.textContent = '🔊 พากย์: ปิด';
+        voiceBtn.classList.remove('active');
+        stopVoice();
+      }
 
       if (state.dualSubEnabled) {
         await syncTargetLang();
@@ -641,6 +768,8 @@
   }
 
   function resetForNewVideo(newVideoId) {
+    stopVoice();
+    state.lastSpokenIndex = -1;
     state.videoId = newVideoId;
     state.title = '';
     state.segments = [];

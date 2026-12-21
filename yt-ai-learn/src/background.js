@@ -7,8 +7,9 @@ const DEFAULT_SETTINGS = {
   targetLang: 'ไทย'
 };
 
-// In-memory cache for translated subtitle batches during the service worker session
+// In-memory cache for translated subtitle & web batches during the service worker session
 const translationCache = new Map();
+const webTranslationCache = new Map();
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(DEFAULT_SETTINGS);
@@ -248,6 +249,71 @@ async function translateSubtitleBatch({ videoId, lines }) {
 }
 
 /**
+ * Batch translate web article / social media blocks (Phase 2 & 3)
+ */
+async function translateWebBatch({ siteKey, context, items }) {
+  const settings = await getSettings();
+  const targetLang = settings.targetLang || 'ไทย';
+
+  if (settings.provider === 'rust_server') {
+    const data = await callRustServer(settings.rustServerUrl, '/api/translate-web', {
+      siteKey: siteKey || 'web',
+      targetLang,
+      context: context || 'article',
+      items: items || []
+    });
+    return data.translations || {};
+  }
+
+  const result = {};
+  const toTranslate = [];
+  const idToCacheKey = new Map();
+
+  for (const item of items || []) {
+    const cacheKey = `${siteKey || 'web'}:${targetLang}:${item.text.trim()}`;
+    if (webTranslationCache.has(cacheKey)) {
+      result[item.id] = webTranslationCache.get(cacheKey);
+    } else {
+      idToCacheKey.set(item.id, cacheKey);
+      toTranslate.push({ id: item.id, t: item.text });
+    }
+  }
+
+  if (toTranslate.length === 0) {
+    return result;
+  }
+
+  const styleHint =
+    context === 'social'
+      ? 'แปลโพสต์/คอมเมนต์โซเชียลให้เป็นธรรมชาติ อ่านลื่น เข้าใจบริบทและศัพท์แสลง คงชื่อเฉพาะ/@handle/#hashtag และศัพท์เทคนิคไว้ตามความเหมาะสม'
+      : 'แปลบทความ/ข่าวให้อ่านเข้าใจง่าย กระชับ เป็นธรรมชาติ คงศัพท์เทคนิคหรือชื่อเฉพาะที่ควรทับศัพท์ไว้ตามความเหมาะสม';
+
+  const systemPrompt = `คุณคือนักแปลมืออาชีพ ${styleHint} แปลข้อความแต่ละรายการเป็นภาษา${targetLang}
+ตอบกลับเป็น JSON Array เท่านั้น ห้ามมีข้อความอื่นนอก JSON รูปแบบ: [{"id": "id เดิม", "tr": "คำแปล"}]`;
+
+  const raw = await callLLM({
+    systemPrompt,
+    userPrompt: JSON.stringify(toTranslate),
+    temperature: 0.2
+  });
+
+  const parsed = extractJsonArray(raw);
+  if (!parsed) {
+    throw new Error('AI ตอบกลับรูปแบบคำแปลเว็บไม่ถูกต้อง กรุณาลองใหม่');
+  }
+
+  for (const row of parsed) {
+    if (typeof row?.id === 'string' && typeof row?.tr === 'string') {
+      const ck = idToCacheKey.get(row.id);
+      if (ck) webTranslationCache.set(ck, row.tr);
+      result[row.id] = row.tr;
+    }
+  }
+
+  return result;
+}
+
+/**
  * Summarize, Explain, or Answer questions about the YouTube video
  */
 async function handleVideoAI({ videoId, mode, title, transcriptText, question, currentTimeLabel, localContext }) {
@@ -367,6 +433,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
 
+      if (msg.type === 'TRANSLATE_WEB_BATCH') {
+        const translations = await translateWebBatch(msg);
+        sendResponse({ ok: true, translations });
+        return;
+      }
+
       if (msg.type === 'VIDEO_AI') {
         const answer = await handleVideoAI(msg);
         sendResponse({ ok: true, answer });
@@ -380,4 +452,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   })();
 
   return true; // keep async message channel open
+});
+
+chrome.commands?.onCommand.addListener(async (command) => {
+  if (command !== 'toggle-page-translation') return;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (tab?.id) {
+      await chrome.tabs.sendMessage(tab.id, { type: 'TOGGLE_PAGE_TRANSLATION' });
+    }
+  } catch (_) {}
 });

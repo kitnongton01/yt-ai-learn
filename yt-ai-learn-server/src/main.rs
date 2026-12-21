@@ -41,6 +41,23 @@ struct TranslateBatchRequest {
 }
 
 #[derive(Deserialize)]
+struct WebItem {
+    id: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct TranslateWebRequest {
+    #[serde(rename = "siteKey", default = "default_site")]
+    site_key: String,
+    #[serde(rename = "targetLang", default = "default_lang")]
+    target_lang: String,
+    #[serde(default)]
+    context: String, // e.g. "social" | "article"
+    items: Vec<WebItem>,
+}
+
+#[derive(Deserialize)]
 struct VideoAiRequest {
     #[serde(rename = "videoId", default)]
     video_id: String,
@@ -71,6 +88,10 @@ struct ApiResponse<T: Serialize> {
 
 fn default_lang() -> String {
     "ไทย".to_string()
+}
+
+fn default_site() -> String {
+    "web".to_string()
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
@@ -334,6 +355,100 @@ async fn video_ai(
     }
 }
 
+async fn translate_web(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<TranslateWebRequest>,
+) -> (StatusCode, Json<Value>) {
+    let mut cached =
+        storage::load_web_cache(&state.config.cache_dir, &req.site_key, &req.target_lang);
+
+    let mut result: HashMap<String, String> = HashMap::new();
+    let mut missing: Vec<Value> = Vec::new();
+    let mut id_to_hash: HashMap<String, String> = HashMap::new();
+
+    for item in &req.items {
+        let hash = storage::text_hash_key(&item.text);
+        if let Some(tr) = cached.get(&hash) {
+            result.insert(item.id.clone(), tr.clone());
+        } else {
+            id_to_hash.insert(item.id.clone(), hash);
+            missing.push(json!({ "id": item.id, "t": item.text }));
+        }
+    }
+
+    if missing.is_empty() {
+        return (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "translations": result, "cached": true })),
+        );
+    }
+
+    let style_hint = if req.context == "social" {
+        "แปลโพสต์/คอมเมนต์โซเชียลให้เป็นธรรมชาติ อ่านลื่น เข้าใจบริบทและศัพท์แสลง คงชื่อเฉพาะ/@handle/#hashtag และศัพท์เทคนิคไว้ตามความเหมาะสม"
+    } else {
+        "แปลบทความ/ข่าวให้อ่านเข้าใจง่าย กระชับ เป็นธรรมชาติ คงศัพท์เทคนิคหรือชื่อเฉพาะที่ควรทับศัพท์ไว้ตามความเหมาะสม"
+    };
+
+    let system_prompt = format!(
+        "คุณคือนักแปลมืออาชีพ {style_hint} แปลข้อความแต่ละรายการเป็นภาษา{}\nตอบกลับเป็น JSON Array เท่านั้น ห้ามมีข้อความอื่นนอก JSON รูปแบบ: [{{\"id\": \"id เดิม\", \"tr\": \"คำแปล\"}}]",
+        req.target_lang
+    );
+    let user_prompt = serde_json::to_string(&missing).unwrap_or_else(|_| "[]".to_string());
+
+    let raw = match llm::call_llm(&state.client, &state.config, &system_prompt, &user_prompt, 0.2)
+        .await
+    {
+        Ok(text) => text,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            );
+        }
+    };
+
+    let json_slice = match extract_json_array(&raw) {
+        Some(slice) => slice,
+        None => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "ok": false, "error": "AI ตอบกลับรูปแบบคำแปลเว็บไม่ถูกต้อง" })),
+            );
+        }
+    };
+
+    #[derive(Deserialize)]
+    struct Row {
+        id: String,
+        tr: String,
+    }
+
+    match serde_json::from_str::<Vec<Row>>(json_slice) {
+        Ok(rows) => {
+            for row in rows {
+                if let Some(hash) = id_to_hash.get(&row.id) {
+                    cached.insert(hash.clone(), row.tr.clone());
+                }
+                result.insert(row.id, row.tr);
+            }
+            storage::save_web_cache(
+                &state.config.cache_dir,
+                &req.site_key,
+                &req.target_lang,
+                &cached,
+            );
+            (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "translations": result, "cached": false })),
+            )
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("แปลง JSON คำแปลเว็บไม่สำเร็จ: {e}") })),
+        ),
+    }
+}
+
 async fn get_notes(State(state): State<Arc<AppState>>) -> Json<ApiResponse<Value>> {
     let notes = storage::list_notes(&state.config.notes_dir);
     Json(ApiResponse {
@@ -374,6 +489,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/api/test", post(test_connection))
         .route("/api/translate-batch", post(translate_batch))
+        .route("/api/translate-web", post(translate_web))
         .route("/api/video-ai", post(video_ai))
         .route("/api/notes", get(get_notes))
         .layer(cors)

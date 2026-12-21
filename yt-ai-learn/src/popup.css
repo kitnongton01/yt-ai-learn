@@ -105,6 +105,20 @@ select:focus {
   background: #323644;
 }
 
+.btn-accent {
+  width: 100%;
+  background: linear-gradient(135deg, #2563eb, #0284c7);
+  color: #ffffff;
+}
+
+.btn-accent:hover {
+  filter: brightness(1.08);
+}
+
+.btn-accent.active {
+  background: #dc2626;
+}
+
 .status {
   min-height: 18px;
   font-size: 12px;

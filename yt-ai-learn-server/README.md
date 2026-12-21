@@ -37,7 +37,8 @@ yt-ai-learn-server/
 | :--- | :--- | :--- |
 | `GET` | `/health` | Returns server status, active provider, model, and notes directory. |
 | `POST` | `/api/test` | Sends a tiny prompt to verify AI provider connectivity. |
-| `POST` | `/api/translate-batch` | Batch-translates subtitle lines with disk caching. |
+| `POST` | `/api/translate-batch` | Batch-translates YouTube subtitle lines with disk caching. |
+| `POST` | `/api/translate-web` | Batch-translates news articles and social media posts with text-hash disk caching. |
 | `POST` | `/api/video-ai` | Runs `summary`, `explain`, `explain_now`, or `ask` on a transcript. |
 | `GET` | `/api/notes` | Lists saved Markdown note filenames in `NOTES_DIR`. |
 

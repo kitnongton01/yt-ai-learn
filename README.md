@@ -67,8 +67,8 @@ yt-ai-learn/
 ## Roadmap
 
 - [x] **Phase 1:** YouTube dual subtitles + in-page AI summary, explain, and Q&A + Rust local server with disk cache & Markdown notes.
-- [ ] **Phase 2:** Inline bilingual translation for news sites and technical articles.
-- [ ] **Phase 3:** Lazy, infinite-scroll bilingual translation for social feeds (X, Reddit, LinkedIn) using `IntersectionObserver` and `MutationObserver`.
+- [x] **Phase 2:** Inline bilingual translation for news sites and technical articles (`Alt+Q` or popup toggle).
+- [x] **Phase 3:** Lazy, infinite-scroll bilingual translation for social feeds (X, Reddit, LinkedIn) using `IntersectionObserver` and `MutationObserver`.
 
 ---
 

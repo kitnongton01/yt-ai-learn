@@ -77,6 +77,48 @@ pub fn save_subtitle_cache(
     }
 }
 
+pub fn text_hash_key(text: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in text.trim().as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn web_cache_path(cache_dir: &Path, site_key: &str, target_lang: &str) -> PathBuf {
+    let fname = format!(
+        "web_{}_{}.json",
+        sanitize_id(site_key),
+        lang_cache_key(target_lang)
+    );
+    cache_dir.join(fname)
+}
+
+pub fn load_web_cache(
+    cache_dir: &Path,
+    site_key: &str,
+    target_lang: &str,
+) -> HashMap<String, String> {
+    let path = web_cache_path(cache_dir, site_key, target_lang);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_web_cache(
+    cache_dir: &Path,
+    site_key: &str,
+    target_lang: &str,
+    map: &HashMap<String, String>,
+) {
+    let path = web_cache_path(cache_dir, site_key, target_lang);
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        let _ = fs::write(path, json);
+    }
+}
+
 fn note_path(notes_dir: &Path, video_id: &str, mode: &str) -> PathBuf {
     let fname = format!("{}_{}.md", sanitize_id(video_id), sanitize_id(mode));
     notes_dir.join(fname)

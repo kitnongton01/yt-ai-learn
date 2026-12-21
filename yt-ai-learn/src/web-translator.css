@@ -1,0 +1,64 @@
+.ytal-web-trans {
+  margin: 6px 0 10px 0;
+  padding: 6px 10px;
+  border-left: 3px solid #3b82f6;
+  background: rgba(59, 130, 246, 0.08);
+  border-radius: 0 6px 6px 0;
+  font-family: "Noto Sans Thai", "Inter", system-ui, sans-serif;
+  font-size: 0.95em;
+  line-height: 1.6;
+  color: inherit;
+  opacity: 0.94;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ytal-web-loading {
+  border-left-color: #93c5fd;
+  opacity: 0.7;
+  font-style: italic;
+}
+
+.ytal-web-error {
+  border-left-color: #ef4444;
+  background: rgba(239, 68, 68, 0.12);
+  color: #f87171;
+}
+
+#ytal-web-toast {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 2147483647;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: rgba(18, 19, 22, 0.92);
+  color: #f3f4f6;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 999px;
+  padding: 8px 14px;
+  font-family: "Noto Sans Thai", "Inter", system-ui, sans-serif;
+  font-size: 12.5px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(8px);
+}
+
+#ytal-web-toast.ytal-toast-error {
+  border-color: rgba(239, 68, 68, 0.6);
+  color: #fca5a5;
+}
+
+.ytal-toast-close {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+  border: none;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.ytal-toast-close:hover {
+  background: #ef4444;
+}

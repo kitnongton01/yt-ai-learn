@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "YT AI Learn — Dual Subtitles & AI Tutor",
-  "version": "0.1.0",
-  "description": "แปลซับสองภาษา สรุป และอธิบายเนื้อหาคลิป YouTube ด้วย AI (Gemini / Ollama / OpenAI)",
+  "name": "YT AI Learn — YouTube, Web & Social AI Translator",
+  "version": "0.2.0",
+  "description": "แปลซับสองภาษา สรุปและอธิบายคลิป YouTube พร้อมแปลเว็บข่าวและโซเชียล (X, Reddit, LinkedIn) ด้วย AI",
   "permissions": [
-    "storage"
+    "storage",
+    "activeTab"
   ],
   "host_permissions": [
     "https://www.youtube.com/*",
@@ -22,6 +23,14 @@
     "default_popup": "src/popup.html",
     "default_title": "YT AI Learn"
   },
+  "commands": {
+    "toggle-page-translation": {
+      "suggested_key": {
+        "default": "Alt+Q"
+      },
+      "description": "เปิด/ปิดการแปลหน้าเว็บและโซเชียลแบบสองภาษา"
+    }
+  },
   "content_scripts": [
     {
       "matches": ["https://www.youtube.com/*"],
@@ -33,6 +42,13 @@
       "matches": ["https://www.youtube.com/*"],
       "js": ["src/youtube.js"],
       "css": ["src/youtube.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "exclude_matches": ["https://www.youtube.com/*"],
+      "js": ["src/web-translator.js"],
+      "css": ["src/web-translator.css"],
       "run_at": "document_idle"
     }
   ]

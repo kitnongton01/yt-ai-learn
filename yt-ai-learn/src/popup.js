@@ -1,3 +1,4 @@
+const togglePageBtn = document.getElementById('togglePageBtn');
 const providerEl = document.getElementById('provider');
 const rustUrlFieldEl = document.getElementById('rustUrlField');
 const rustServerUrlEl = document.getElementById('rustServerUrl');
@@ -89,4 +90,48 @@ testBtn.addEventListener('click', async () => {
   }
 });
 
+async function syncPageButton() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id || !tab.url || tab.url.startsWith('chrome://') || tab.url.includes('youtube.com/')) {
+      togglePageBtn.textContent = tab?.url?.includes('youtube.com/')
+        ? '🎬 บน YouTube ใช้แผงด้านขวาได้เลย'
+        : '🌐 เปิดเว็บข่าว / X / Reddit เพื่อแปล';
+      togglePageBtn.disabled = true;
+      togglePageBtn.style.opacity = '0.6';
+      return;
+    }
+    const resp = await chrome.tabs.sendMessage(tab.id, { type: 'GET_PAGE_TRANSLATION_STATE' }).catch(() => null);
+    if (resp?.enabled) {
+      togglePageBtn.textContent = `🛑 ปิดการแปลหน้านี้ (แปลแล้ว ${resp.count || 0})`;
+      togglePageBtn.classList.add('active');
+    } else {
+      togglePageBtn.textContent = '🌐 แปลหน้าเว็บนี้ (Alt+Q)';
+      togglePageBtn.classList.remove('active');
+    }
+  } catch (_) {}
+}
+
+togglePageBtn.addEventListener('click', async () => {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) return;
+    const resp = await chrome.tabs.sendMessage(tab.id, { type: 'TOGGLE_PAGE_TRANSLATION' });
+    if (resp?.ok) {
+      if (resp.enabled) {
+        togglePageBtn.textContent = '🛑 ปิดการแปลหน้านี้';
+        togglePageBtn.classList.add('active');
+        setStatus('เปิดการแปลหน้าเว็บแล้ว ✅', 'ok');
+      } else {
+        togglePageBtn.textContent = '🌐 แปลหน้าเว็บนี้ (Alt+Q)';
+        togglePageBtn.classList.remove('active');
+        setStatus('ปิดการแปลหน้าเว็บแล้ว', '');
+      }
+    }
+  } catch (_) {
+    setStatus('กรุณารีเฟรชหน้าเว็บ (F5) 1 ครั้งก่อนกดแปลครับ', 'err');
+  }
+});
+
 init();
+syncPageButton();

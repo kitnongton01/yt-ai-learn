@@ -103,10 +103,132 @@
   display: none !important;
 }
 
+.ytal-primary-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ytal-btn-primary,
+.ytal-btn-outline {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ytal-btn-primary {
+  background: #3b82f6;
+  border: 1px solid #3b82f6;
+  color: #ffffff;
+}
+
+.ytal-btn-primary:hover,
+.ytal-btn-primary.active {
+  background: #2563eb;
+  border-color: #60a5fa;
+}
+
+.ytal-btn-outline {
+  background: transparent;
+  border: 1px solid var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.24));
+  color: var(--yt-spec-text-primary, #f1f1f1);
+}
+
+.ytal-btn-outline:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.ytal-btn-outline.active {
+  border-color: #3b82f6;
+  background: rgba(59, 130, 246, 0.16);
+}
+
+.ytal-cc-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  line-height: 1.2;
+}
+
 .ytal-tabs {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr);
   gap: 6px;
+}
+
+.ytal-tr-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  position: sticky;
+  top: 0;
+  background: var(--yt-spec-raised-background, #181818);
+  padding-bottom: 6px;
+}
+
+#ytal-tr-search {
+  flex: 1;
+  background: var(--yt-spec-general-background-a, rgba(255, 255, 255, 0.06));
+  color: var(--yt-spec-text-primary, #f1f1f1);
+  border: 1px solid var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.18));
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  outline: none;
+}
+
+#ytal-tr-search:focus {
+  border-color: #3b82f6;
+}
+
+.ytal-tr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ytal-tr-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 2px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.ytal-tr-ts {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.ytal-tr-body {
+  min-width: 0;
+}
+
+.ytal-tr-text {
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--yt-spec-text-primary, #f1f1f1);
+}
+
+.ytal-tr-trans {
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: #fde047;
+  margin-top: 2px;
 }
 
 .ytal-tab {

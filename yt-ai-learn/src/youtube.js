@@ -344,6 +344,74 @@
     el.classList.toggle('ytal-status-error', Boolean(isError));
   }
 
+  async function showTranscriptView() {
+    const outputEl = document.getElementById('ytal-output');
+    if (!outputEl) return;
+
+    const requestedVideoId = state.videoId;
+    outputEl.innerHTML = `<div class="ytal-loading">กำลังดึง Transcript จากคลิป...</div>`;
+
+    const ok = await ensureTranscriptLoaded();
+    if (state.videoId !== requestedVideoId) return;
+    if (!ok) {
+      outputEl.innerHTML = `<div class="ytal-error-box">${escapeHtml(state.transcriptError || 'ไม่พบคำบรรยาย (CC) ของคลิปนี้')}</div>`;
+      return;
+    }
+
+    const renderRows = (query = '') => {
+      const q = query.trim().toLowerCase();
+      const filtered = q
+        ? state.segments.filter((s) => s.text.toLowerCase().includes(q) || (state.translations[s.index] || '').toLowerCase().includes(q))
+        : state.segments;
+
+      if (!filtered.length) {
+        return `<div class="ytal-placeholder">ไม่พบข้อความที่ตรงกับ "${escapeHtml(query)}"</div>`;
+      }
+
+      return filtered
+        .map((s) => {
+          const ts = formatTime(s.start);
+          const tr = state.translations[s.index];
+          return `
+            <div class="ytal-tr-row">
+              <button class="ytal-ts-btn ytal-tr-ts" data-seconds="${Math.floor(s.start)}" title="ข้ามไปที่ ${ts}">${ts}</button>
+              <div class="ytal-tr-body">
+                <div class="ytal-tr-text">${escapeHtml(s.text)}</div>
+                ${tr ? `<div class="ytal-tr-trans">${escapeHtml(tr)}</div>` : ''}
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+    };
+
+    outputEl.innerHTML = `
+      <div class="ytal-tr-toolbar">
+        <input id="ytal-tr-search" type="text" placeholder="ค้นหาใน Transcript..." autocomplete="off" />
+        <button id="ytal-tr-copy" class="ytal-chip" type="button">คัดลอก</button>
+      </div>
+      <div id="ytal-tr-list" class="ytal-tr-list">${renderRows()}</div>
+    `;
+
+    const searchInput = outputEl.querySelector('#ytal-tr-search');
+    const listEl = outputEl.querySelector('#ytal-tr-list');
+    const copyBtn = outputEl.querySelector('#ytal-tr-copy');
+
+    searchInput.addEventListener('input', () => {
+      listEl.innerHTML = renderRows(searchInput.value);
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(buildTimestampedTranscript(state.segments));
+        copyBtn.textContent = 'คัดลอกแล้ว ✓';
+        setTimeout(() => { copyBtn.textContent = 'คัดลอก'; }, 1500);
+      } catch (_) {
+        copyBtn.textContent = 'คัดลอกไม่ได้';
+      }
+    });
+  }
+
   async function runAIMode(mode, customQuestion = '') {
     const outputEl = document.getElementById('ytal-output');
     if (!outputEl) return;
@@ -422,15 +490,25 @@
       </div>
 
       <div id="ytal-body" class="ytal-body">
-        <div class="ytal-tabs">
-          <button class="ytal-tab active" data-mode="summary">📝 สรุปคลิป</button>
-          <button class="ytal-tab" data-mode="explain">💡 อธิบายให้ง่าย</button>
-          <button class="ytal-tab" data-mode="explain_now">⏱️ อธิบายช่วงนี้</button>
+        <div class="ytal-primary-actions">
+          <button id="ytal-gen-summary" class="ytal-btn-primary ytal-tab" data-mode="summary" type="button">
+            <span>☰</span>
+            <span>Generate Summary</span>
+          </button>
+          <button id="ytal-gen-transcript" class="ytal-btn-outline ytal-tab" data-mode="transcript" type="button">
+            <span class="ytal-cc-badge">CC</span>
+            <span>Generate Transcript</span>
+          </button>
+        </div>
+
+        <div class="ytal-tabs ytal-tabs-secondary">
+          <button class="ytal-tab" data-mode="explain" type="button">💡 อธิบายให้ง่าย</button>
+          <button class="ytal-tab" data-mode="explain_now" type="button">⏱️ อธิบายช่วงนี้</button>
         </div>
 
         <div id="ytal-output" class="ytal-output">
           <div class="ytal-placeholder">
-            กด <strong>📝 สรุปคลิป</strong> หรือ <strong>💡 อธิบายให้ง่าย</strong> เพื่อเริ่มให้ AI ช่วยสรุปเนื้อหาคลิปนี้ พร้อมไทม์สแตมป์คลิกข้ามช่วงได้ทันที
+            กด <strong>Generate Summary</strong> เพื่อสรุปคลิปด้วย AI หรือ <strong>Generate Transcript</strong> เพื่อดูบทพูดทั้งหมดพร้อมไทม์สแตมป์ (ไม่ต้องใช้ API Key)
           </div>
         </div>
 
@@ -471,13 +549,17 @@
       }
     });
 
-    // Event: Mode tabs
+    // Event: Mode tabs (including NoteGPT-style Generate Summary & Generate Transcript)
     const tabs = panel.querySelectorAll('.ytal-tab');
     tabs.forEach((btn) => {
       btn.addEventListener('click', () => {
         tabs.forEach((b) => b.classList.remove('active'));
         btn.classList.add('active');
-        runAIMode(btn.dataset.mode);
+        if (btn.dataset.mode === 'transcript') {
+          showTranscriptView();
+        } else {
+          runAIMode(btn.dataset.mode);
+        }
       });
     });
 
@@ -528,7 +610,7 @@
     if (outputEl) {
       outputEl.innerHTML = `
         <div class="ytal-placeholder">
-          กด <strong>📝 สรุปคลิป</strong> หรือ <strong>💡 อธิบายให้ง่าย</strong> เพื่อเริ่มให้ AI ช่วยสรุปเนื้อหาคลิปนี้ พร้อมไทม์สแตมป์คลิกข้ามช่วงได้ทันที
+          กด <strong>Generate Summary</strong> เพื่อสรุปคลิปด้วย AI หรือ <strong>Generate Transcript</strong> เพื่อดูบทพูดทั้งหมดพร้อมไทม์สแตมป์ (ไม่ต้องใช้ API Key)
         </div>
       `;
     }

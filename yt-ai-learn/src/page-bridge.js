@@ -287,6 +287,56 @@
       }
     }
 
+    // Strategy 3: Auto-trigger YouTube's native CC button so the player itself requests
+    // /api/timedtext with a valid `pot=` Proof-of-Origin token, then capture it!
+    const ccBtn = document.querySelector('.ytp-subtitles-button');
+    if (ccBtn && (tracks.length > 0 || ccBtn.style.display !== 'none')) {
+      try {
+        const isPressed = ccBtn.getAttribute('aria-pressed') === 'true';
+        if (isPressed) {
+          ccBtn.click();
+          await new Promise((r) => setTimeout(r, 180));
+          ccBtn.click();
+        } else {
+          ccBtn.click();
+        }
+
+        // Poll up to 2.7s for the player's own timedtext response to be captured
+        for (let attempt = 0; attempt < 18; attempt++) {
+          await new Promise((r) => setTimeout(r, 150));
+          const liveBody = capturedBodies.get(videoId);
+          if (liveBody) {
+            const segs = parseAnyCaptionText(liveBody);
+            if (segs.length) {
+              return {
+                ok: true,
+                videoId,
+                title,
+                language: track?.languageCode || 'captured',
+                segments: normalizeSegments(segs)
+              };
+            }
+          }
+          const freshUrls = [
+            ...(capturedUrls.get(videoId) || []),
+            ...findTimedTextUrlsFromPerformance(videoId)
+          ];
+          for (const u of freshUrls) {
+            const segs = await tryFetchSegments(withFmt(u, 'json3'));
+            if (segs.length) {
+              return {
+                ok: true,
+                videoId,
+                title,
+                language: track?.languageCode || 'captured',
+                segments: normalizeSegments(segs)
+              };
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
     if (!tracks.length && !candidateUrls.length) {
       return {
         ok: false,

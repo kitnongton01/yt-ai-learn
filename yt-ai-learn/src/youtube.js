@@ -341,6 +341,15 @@
     return match;
   }
 
+  function ensureYouTubeCaptionsOn() {
+    try {
+      const ccBtn = document.querySelector('.ytp-subtitles-button');
+      if (ccBtn && ccBtn.getAttribute('aria-pressed') === 'false') {
+        ccBtn.click();
+      }
+    } catch (_) {}
+  }
+
   function syncNativeCaptionVisibility() {
     const player = document.getElementById('movie_player');
     if (!player) return;
@@ -891,12 +900,13 @@
           voiceBtn.classList.remove('active');
           return;
         }
-        // Automatically enable dual subtitles when turning on voice dubbing
+        // Automatically enable dual subtitles & YouTube CC when turning on voice dubbing
         if (!state.dualSubEnabled) {
           state.dualSubEnabled = true;
           subBtn.textContent = 'ซับคู่: เปิด';
           subBtn.classList.add('active');
         }
+        ensureYouTubeCaptionsOn();
         state.lastSpokenIndex = -1;
         await syncTargetLang();
         ensureSubtitleOverlay();
@@ -922,6 +932,7 @@
       }
 
       if (state.dualSubEnabled) {
+        ensureYouTubeCaptionsOn();
         await syncTargetLang();
         ensureSubtitleOverlay();
         attachVideoListener();
@@ -1009,6 +1020,7 @@
     if (state.dualSubEnabled) {
       setTimeout(async () => {
         if (state.videoId !== newVideoId) return;
+        ensureYouTubeCaptionsOn();
         ensureSubtitleOverlay();
         attachVideoListener();
         const ok = await ensureTranscriptLoaded(true);

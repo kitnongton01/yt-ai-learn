@@ -94,8 +94,19 @@ async function callGemini({ apiKey, model, systemPrompt, userPrompt, temperature
     throw new Error('ยังไม่ได้ใส่ Gemini API Key (กดที่ไอคอนส่วนขยายเพื่อตั้งค่า)');
   }
 
-  const cleanModel = (model || 'gemini-3.5-flash-lite').trim().replace(/^models\//, '');
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent`;
+  const primaryModel = (model || 'gemini-3.5-flash-lite').trim().replace(/^models\//, '');
+  // On temporary 503 / high-demand spikes, retry once then fall back to gemini-3.1-flash-lite
+  const attempts =
+    primaryModel === 'gemini-3.5-flash-lite'
+      ? [
+          { m: primaryModel, waitMs: 0 },
+          { m: primaryModel, waitMs: 1200 },
+          { m: 'gemini-3.1-flash-lite', waitMs: 0 }
+        ]
+      : [
+          { m: primaryModel, waitMs: 0 },
+          { m: primaryModel, waitMs: 1200 }
+        ];
 
   const body = {
     contents: [
@@ -115,26 +126,39 @@ async function callGemini({ apiKey, model, systemPrompt, userPrompt, temperature
     };
   }
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-goog-api-key': apiKey.trim()
-    },
-    body: JSON.stringify(body)
-  });
+  let lastErr = null;
+  for (const step of attempts) {
+    if (step.waitMs > 0) {
+      await new Promise((r) => setTimeout(r, step.waitMs));
+    }
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(step.m)}:generateContent`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey.trim()
+      },
+      body: JSON.stringify(body)
+    });
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
+      if (!text.trim()) {
+        throw new Error('Gemini ไม่ได้ส่งข้อความกลับมา (อาจติด safety filter หรือโมเดลไม่รองรับ)');
+      }
+      return text.trim();
+    }
+
     const errMsg = data?.error?.message || `HTTP ${res.status} ${res.statusText}`;
-    throw new Error(`Gemini API Error: ${errMsg}`);
+    lastErr = new Error(`Gemini API Error: ${errMsg}`);
+    const isTransient = res.status === 503 || res.status === 500 || /high demand|overloaded|unavailable/i.test(errMsg);
+    if (!isTransient) {
+      throw lastErr;
+    }
   }
 
-  const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
-  if (!text.trim()) {
-    throw new Error('Gemini ไม่ได้ส่งข้อความกลับมา (อาจติด safety filter หรือโมเดลไม่รองรับ)');
-  }
-  return text.trim();
+  throw lastErr || new Error('Gemini API Error: เซิร์ฟเวอร์กำลังใช้งานหนาแน่น กรุณาลองใหม่');
 }
 
 /**
